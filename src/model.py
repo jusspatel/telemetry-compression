@@ -2,17 +2,15 @@ import torch
 import torch.nn as nn
 from torch.ao.quantization import QuantStub, DeQuantStub
 
-DWT_COEFF_DIM = 640
-
 class TelemetryCNNEncoder(nn.Module):
-    def __init__(self, latent_channels=20):
+    def __init__(self, latent_channels=4):
         super().__init__()
         self.quant = QuantStub()
         
         self.conv = nn.Sequential(
-            nn.Conv1d(5, 16, kernel_size=5, stride=2, padding=2),
+            nn.Conv1d(5, 16, kernel_size=5, stride=1, padding=2),
             nn.ReLU(),
-            nn.Conv1d(16, 32, kernel_size=5, stride=2, padding=2),
+            nn.Conv1d(16, 32, kernel_size=5, stride=1, padding=2),
             nn.ReLU(),
             nn.Conv1d(32, latent_channels, kernel_size=5, stride=1, padding=2),
             nn.ReLU()
@@ -26,27 +24,22 @@ class TelemetryCNNEncoder(nn.Module):
         return x
 
 class TelemetryCNNDecoder(nn.Module):
-    def __init__(self, latent_channels=20):
+    def __init__(self, latent_channels=4):
         super().__init__()
         
         self.deconv = nn.Sequential(
             nn.Conv1d(latent_channels, 32, kernel_size=5, stride=1, padding=2),
             nn.ReLU(),
-            
-            nn.Upsample(scale_factor=2, mode='linear', align_corners=False),
             nn.Conv1d(32, 16, kernel_size=5, stride=1, padding=2),
             nn.ReLU(),
-            
-            nn.Upsample(scale_factor=2, mode='linear', align_corners=False),
             nn.Conv1d(16, 5, kernel_size=5, stride=1, padding=2),
         )
 
     def forward(self, x):
-        x = self.deconv(x)
-        return x
+        return self.deconv(x)
 
 class TelemetryAutoencoder(nn.Module):
-    def __init__(self, input_dim=None, latent_channels=20):
+    def __init__(self, input_dim=None, latent_channels=4):
         super().__init__()
         self.encoder = TelemetryCNNEncoder(latent_channels)
         self.decoder = TelemetryCNNDecoder(latent_channels)
