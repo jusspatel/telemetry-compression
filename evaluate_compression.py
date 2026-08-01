@@ -58,6 +58,15 @@ def main():
         coeffs_dwt = decompose_window(w)
         thresh_dwt = threshold_coefficients(coeffs_dwt)
         recon_dwt = reconstruct_window(thresh_dwt, WINDOW_SIZE)
+        
+        throttle_idx = CHANNELS.index("Throttle")
+        brake_idx = CHANNELS.index("Brake")
+        ngear_idx = CHANNELS.index("nGear")
+        
+        recon_dwt[:, ngear_idx] = np.round(recon_dwt[:, ngear_idx])
+        recon_dwt[:, throttle_idx] = np.clip(recon_dwt[:, throttle_idx], 0.0, 100.0)
+        recon_dwt[:, brake_idx] = np.clip(recon_dwt[:, brake_idx], 0.0, 1.0)
+        
         cr_dwt = compression_ratio(thresh_dwt)
         if cr_dwt != float('inf'): dwt_crs.append(cr_dwt)
         
@@ -72,8 +81,9 @@ def main():
 
         recon_cnn_norm = out_tensor.squeeze(0).numpy().transpose(1, 0)
         recon_cnn = denormalize_windows(np.expand_dims(recon_cnn_norm, 0), stats)[0]
-        ngear_idx = CHANNELS.index("nGear")
         recon_cnn[:, ngear_idx] = np.round(recon_cnn[:, ngear_idx])
+        recon_cnn[:, throttle_idx] = np.clip(recon_cnn[:, throttle_idx], 0.0, 100.0)
+        recon_cnn[:, brake_idx] = np.clip(recon_cnn[:, brake_idx], 0.0, 1.0)
 
         psnr_cnn = calculate_psnr(w, recon_cnn)
         for ch in CHANNELS: cnn_psnrs[ch].append(psnr_cnn[ch])

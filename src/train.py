@@ -87,7 +87,7 @@ def train():
         loss = torch.mean(l1_errors) + torch.mean(grad_errors) * 10.0 + torch.mean(spectral_errors) * 0.5
         return loss
 
-    epochs = 100
+    epochs = 200
     print(f"\nStarting Channel-Bottleneck QAT Training (epochs={epochs})...")
     
     for epoch in range(epochs):

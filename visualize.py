@@ -32,8 +32,16 @@ def visualize():
 
     coeffs = decompose_window(window)
     thresh_coeffs = threshold_coefficients(coeffs)
-    reconstructed_dwt = reconstruct_window(thresh_coeffs, WINDOW_SIZE)
     cr_dwt = compression_ratio(thresh_coeffs)
+    reconstructed_dwt = reconstruct_window(thresh_coeffs, WINDOW_SIZE)
+
+    throttle_idx = CHANNELS.index("Throttle")
+    brake_idx = CHANNELS.index("Brake")
+    ngear_idx = CHANNELS.index("nGear")
+    
+    reconstructed_dwt[:, ngear_idx] = np.round(reconstructed_dwt[:, ngear_idx])
+    reconstructed_dwt[:, throttle_idx] = np.clip(reconstructed_dwt[:, throttle_idx], 0.0, 100.0)
+    reconstructed_dwt[:, brake_idx] = np.clip(reconstructed_dwt[:, brake_idx], 0.0, 1.0)
 
     stats = np.load("dataset_stats.npy", allow_pickle=True).item()
 
@@ -55,8 +63,9 @@ def visualize():
     recon_cnn_norm = out_tensor.squeeze(0).numpy().transpose(1, 0)
     reconstructed_cnn = denormalize_windows(np.expand_dims(recon_cnn_norm, 0), stats)[0]
     
-    ngear_idx = CHANNELS.index("nGear")
     reconstructed_cnn[:, ngear_idx] = np.round(reconstructed_cnn[:, ngear_idx])
+    reconstructed_cnn[:, throttle_idx] = np.clip(reconstructed_cnn[:, throttle_idx], 0.0, 100.0)
+    reconstructed_cnn[:, brake_idx] = np.clip(reconstructed_cnn[:, brake_idx], 0.0, 1.0)
 
     original_bytes = WINDOW_SIZE * len(CHANNELS) * 4
     # Time dimension is not downsampled: 128 timesteps
