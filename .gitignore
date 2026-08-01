@@ -1,0 +1,6 @@
+data/*
+exploration/*
+src/__pycache__
+*.npy
+*.pth
+mlp_comparison_viz.png
