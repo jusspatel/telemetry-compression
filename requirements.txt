@@ -1,0 +1,8 @@
+numpy==2.4.6
+pandas==2.3.3
+scipy==1.15.2
+fastf1==3.8.3
+torch==2.9.1
+matplotlib==3.10.0
+streamlit==1.58.0
+PyWavelets

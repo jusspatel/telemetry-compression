@@ -1,4 +1,3 @@
-data/*
 exploration/*
 src/__pycache__
 *.npy
