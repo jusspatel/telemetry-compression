@@ -70,7 +70,7 @@ tab1, tab2, tab3, tab4 = st.tabs(["Signal Visualization", "Core Metrics", "Trans
 # --- TAB 1: Visualization ---
 with tab1:
     st.header("Interactive Signal Reconstruction")
-    window_idx = st.slider("Select Telemetry Window (Scroll through race timeline)", 0, len(test_windows)-1, 0)
+    window_idx = st.slider("Select Telemetry Window (Scroll through race timeline)", 0, len(test_windows)-1, 60)
     window = test_windows[window_idx]
     
     coeffs = decompose_window(window)
