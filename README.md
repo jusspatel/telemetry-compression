@@ -1,5 +1,6 @@
 # F1 Telemetry Neural Compressor
 
+Link to streamlit website : https://telemetry-compression.streamlit.app/
 Modern Formula 1 cars generate millions of data points per second. Streaming that telemetry live from the edge (the car) to the pit wall requires extreme compression. Traditional math algorithms like Discrete Wavelet Transforms (DWT) hit a hard ceiling when trying to maintain signal fidelity, and standard deep learning models are too massive and slow to run on edge hardware.
 
 This project is an exploration into solving that exact bottleneck. It is a custom-built, edge-optimized **Multi-Scale INT8 Quantized Autoencoder** that compresses telemetry by **~7.8x** while executing in under 1.5 milliseconds on a standard CPU.
