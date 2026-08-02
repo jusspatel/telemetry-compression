@@ -1,6 +1,7 @@
 exploration/*
 src/__pycache__
 *.npy
+!dataset_stats.npy
 *.pth
 !quantized_autoencoder.pth
 mlp_comparison_viz.png
