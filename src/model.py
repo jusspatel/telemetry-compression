@@ -60,11 +60,29 @@ class TelemetryCNNDecoder(nn.Module):
         )
         
         self.add = FloatFunctional()
+        
+        import os, numpy as np
+        if os.path.exists("dataset_stats.npy"):
+            stats = np.load("dataset_stats.npy", allow_pickle=True).item()
+            t_mean, t_std = stats["Throttle"]["mean"], stats["Throttle"]["std"]
+            b_mean, b_std = stats["Brake"]["mean"], stats["Brake"]["std"]
+            self.t_min = (0.0 - t_mean) / (t_std + 1e-8)
+            self.t_max = (100.0 - t_mean) / (t_std + 1e-8)
+            self.b_min = (0.0 - b_mean) / (b_std + 1e-8)
+            self.b_max = (1.0 - b_mean) / (b_std + 1e-8)
+        else:
+            self.t_min, self.t_max = -5.0, 5.0
+            self.b_min, self.b_max = -5.0, 5.0
 
     def forward(self, x):
         out_s = self.deconv_small(x)
         out_l = self.deconv_large(x)
-        return self.add.add(out_s, out_l)
+        out = self.add.add(out_s, out_l)
+        
+        throttle = torch.sigmoid(out[:, 2:3, :]) * (self.t_max - self.t_min) + self.t_min
+        brake = torch.sigmoid(out[:, 3:4, :]) * (self.b_max - self.b_min) + self.b_min
+        
+        return torch.cat([out[:, 0:2, :], throttle, brake, out[:, 4:5, :]], dim=1)
 
 class TelemetryAutoencoder(nn.Module):
     def __init__(self, input_dim=None, latent_channels=4):

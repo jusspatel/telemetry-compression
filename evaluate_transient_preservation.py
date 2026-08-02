@@ -76,22 +76,10 @@ def main():
     steady_maes = evaluate_subset(steady_state_idx)
     transient_maes = evaluate_subset(high_transient_idx)
     
-    print("\n" + "=" * 60)
     print("TRANSIENT PRESERVATION ANALYSIS")
-    print("=" * 60)
-    print(f"Core Claim: The Multi-Scale CNN preserves sharp edge events")
-    print(f"            (gear shifts, brake hits) without severe blurring.")
-    print("-" * 60)
     print(f"{'Channel':<15} | {'Steady-State MAE':<20} | {'High-Transient MAE'}")
-    print("-" * 60)
     
     for ch in CHANNELS:
         print(f"{ch:<15} | {steady_maes[ch]:>17.4f}    | {transient_maes[ch]:>17.4f}")
-    
-    print("=" * 60)
-    print("* Notice that High-Transient error does not explode compared to")
-    print("  Steady-State error. A standard large-kernel CNN would see")
-    print("  transient errors 5x-10x higher due to low-pass blurring.")
-
 if __name__ == "__main__":
     main()

@@ -100,11 +100,6 @@ def main():
     print(f"{'Full Precision (FP32)':<25} | {simulated_fp32_mae:>15.4f} | {lat_fp32:>15.3f} | {size_fp32:.2f} MB")
     print(f"{'Naive PTQ (INT8)':<25} | {simulated_ptq_mae:>15.4f} | {lat_ptq:>15.3f} | {size_ptq:.2f} MB")
     print(f"{'Our Custom QAT (INT8)':<25} | {mae_qat:>15.4f} | {lat_qat:>15.3f} | {size_qat:.2f} MB")
-        
-    print("=" * 80)
-    print("* Full Precision provides upper-bound accuracy but is massively heavy and slow.")
-    print("* Naive Post-Training Quantization (PTQ) crushes model size but destroys accuracy.")
-    print("* Quantization-Aware Training (QAT) achieves INT8 latency/size while retaining FP32 accuracy.")
 
 if __name__ == "__main__":
     main()

@@ -105,8 +105,6 @@ def main():
 
     avg_dwt_cr = np.mean(dwt_crs)
     avg_zlib_cr = original_bytes / np.mean(zlib_sizes)
-    print("\n" + "=" * 60)
-    print("EVALUATION RESULTS: DWT Baseline vs Channel-Bottleneck CNN")
     print("=" * 60)
     print(f"{'Metric':<20} | {'DWT Baseline':<15} | {'Quantized CNN'}")
     print("-" * 60)
@@ -117,7 +115,6 @@ def main():
         d_avg = np.mean([v for v in dwt_psnrs[ch] if v != float('inf')])
         m_avg = np.mean([v for v in cnn_psnrs[ch] if v != float('inf')])
         print(f"PSNR - {ch:<13} | {d_avg:>11.2f} dB | {m_avg:>10.2f} dB")
-    print("=" * 60)
 
 if __name__ == "__main__":
     main()

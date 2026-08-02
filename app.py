@@ -21,7 +21,7 @@ from src.wavelets import decompose_window, threshold_coefficients, reconstruct_w
 from src.wavelets import decompose_window, threshold_coefficients, reconstruct_window, compression_ratio
 
 LATENT_CHANNELS = 4
-st.set_page_config(page_title="F1 Telemetry Neural Compressor", layout="wide")
+st.set_page_config(page_title="F1 Telemetry Compressor", layout="wide")
 
 def get_model_size(model):
     torch.save(model.state_dict(), "temp_size.pth")
@@ -32,8 +32,9 @@ def get_model_size(model):
 
 # --- Data Loading (Cached) ---
 @st.cache_resource
-def load_data():
-    dataset = load_driver_telemetry(2024, 'Silverstone', 'R', 'SAI', min_samples=20)
+def load_data(track_name):
+    from src.ingestion import load_driver_telemetry
+    dataset = load_driver_telemetry(2024, track_name, 'R', 'LEC', min_samples=20)
     processed = preprocess_dataset(dataset)
     test_windows = []
     for p in processed: test_windows.extend(p['windows'])
@@ -51,12 +52,18 @@ def load_models():
     model_qat.load_state_dict(torch.load("quantized_autoencoder.pth"))
     return model_qat
 
-with st.spinner("Loading Dataset and Models..."):
-    test_windows, stats = load_data()
+st.sidebar.header("Race Data Selection")
+selected_track = st.sidebar.selectbox(
+    "Select Grand Prix (2024)", 
+    ["Silverstone", "Monaco", "Monza", "Spa"]
+)
+
+with st.spinner(f"Loading {selected_track} Dataset and Models..."):
+    test_windows, stats = load_data(selected_track)
     model_qat = load_models()
 
-st.title("🏎️ F1 Telemetry Neural Compressor")
-st.markdown("Dynamic evaluation dashboard for the **Multi-Scale Inception QAT Autoencoder**.")
+st.title("F1 Telemetry Compressor")
+st.markdown("Evaluation dashboard for the QAT Autoencoder.")
 
 tab1, tab2, tab3, tab4 = st.tabs(["Signal Visualization", "Core Metrics", "Transient Preservation", "Quantization Tradeoffs"])
 
@@ -101,9 +108,8 @@ with tab1:
     axes[-1].set_xlabel('Time (seconds)')
     st.pyplot(fig)
 
-# --- Compute Global Metrics Cached ---
 @st.cache_data
-def compute_global_metrics():
+def compute_global_metrics(track_name):
     throttle_idx = CHANNELS.index("Throttle")
     brake_idx = CHANNELS.index("Brake")
     ngear_idx = CHANNELS.index("nGear")
@@ -171,7 +177,7 @@ def compute_global_metrics():
         'ssims': {ch: np.mean(correlations[ch]) for ch in CHANNELS}
     }
 
-global_metrics = compute_global_metrics()
+global_metrics = compute_global_metrics(selected_track)
 
 # --- TAB 2: Metrics ---
 with tab2:
@@ -191,9 +197,8 @@ with tab2:
     })
     st.dataframe(df_metrics, use_container_width=True, hide_index=True)
 
-# --- TAB 3: Transients ---
 @st.cache_data
-def compute_transient_metrics():
+def compute_transient_metrics(track_name):
     throttle_idx = CHANNELS.index("Throttle")
     brake_idx = CHANNELS.index("Brake")
     ngear_idx = CHANNELS.index("nGear")
@@ -222,7 +227,7 @@ def compute_transient_metrics():
     
     return eval_subset(s_idx), eval_subset(t_idx)
 
-s_maes, t_maes = compute_transient_metrics()
+s_maes, t_maes = compute_transient_metrics(selected_track)
 
 with tab3:
     st.header("Transient Preservation (Anti-Blur)")
@@ -233,11 +238,9 @@ with tab3:
         "High-Transient MAE": [t_maes[ch] for ch in CHANNELS]
     })
     st.dataframe(df_trans, use_container_width=True, hide_index=True)
-    st.info("Notice that the Multi-Scale architecture ensures error does NOT explode during sharp events, proving the network preserves high-frequency edge data rather than blurring it out.")
-
 # --- TAB 4: Tradeoffs ---
 @st.cache_data
-def compute_tradeoffs():
+def compute_tradeoffs(track_name):
     def get_eval(model):
         start = time.time()
         maes = []
@@ -259,7 +262,7 @@ def compute_tradeoffs():
         "Our QAT (INT8)": {"MAE": mae_qat, "Latency (ms)": lat_qat, "Size (MB)": size_qat}
     }
 
-tradeoffs = compute_tradeoffs()
+tradeoffs = compute_tradeoffs(selected_track)
 
 with tab4:
     st.header("Quantization Tradeoff Analysis")
@@ -268,4 +271,3 @@ with tab4:
         for k, v in tradeoffs.items()
     ])
     st.dataframe(df_trade, use_container_width=True, hide_index=True)
-    st.success("QAT successfully shrinks the model size and maximizes throughput to INT8 levels without suffering the catastrophic accuracy drop of Naive Post-Training Quantization.")
