@@ -54,6 +54,9 @@ def main():
     original_bytes = WINDOW_SIZE * len(CHANNELS) * 4
     cnn_cr = original_bytes / (bottleneck_bytes + quant_metadata_bytes)
 
+    zlib_sizes = []
+    import zlib
+
     for w in test_windows:
         coeffs_dwt = decompose_window(w)
         thresh_dwt = threshold_coefficients(coeffs_dwt)
@@ -77,7 +80,19 @@ def main():
         tensor = torch.tensor(w_norm.transpose(1, 0)).unsqueeze(0).float()
 
         with torch.no_grad():
-            out_tensor = model(tensor)
+            # Intercept latent representations to simulate entropy coding
+            latent_float = model.encoder(tensor)
+            out_tensor = model.decoder(latent_float)
+
+        # QAT restricts latent_float to 8-bit equivalent ranges, so casting to uint8 accurately simulates disk size
+        l_min, l_max = latent_float.min(), latent_float.max()
+        if l_max > l_min:
+            latent_uint8 = ((latent_float - l_min) / (l_max - l_min) * 255).round().byte().numpy()
+        else:
+            latent_uint8 = torch.zeros_like(latent_float).byte().numpy()
+            
+        compressed_bytes = len(zlib.compress(latent_uint8.tobytes()))
+        zlib_sizes.append(compressed_bytes + quant_metadata_bytes)
 
         recon_cnn_norm = out_tensor.squeeze(0).numpy().transpose(1, 0)
         recon_cnn = denormalize_windows(np.expand_dims(recon_cnn_norm, 0), stats)[0]
@@ -89,12 +104,14 @@ def main():
         for ch in CHANNELS: cnn_psnrs[ch].append(psnr_cnn[ch])
 
     avg_dwt_cr = np.mean(dwt_crs)
+    avg_zlib_cr = original_bytes / np.mean(zlib_sizes)
     print("\n" + "=" * 60)
     print("EVALUATION RESULTS: DWT Baseline vs Channel-Bottleneck CNN")
     print("=" * 60)
     print(f"{'Metric':<20} | {'DWT Baseline':<15} | {'Quantized CNN'}")
     print("-" * 60)
-    print(f"{'Compression Ratio':<20} | {avg_dwt_cr:>14.2f}x | {cnn_cr:>12.2f}x")
+    print(f"{'Raw Comp. Ratio':<20} | {avg_dwt_cr:>14.2f}x | {cnn_cr:>12.2f}x")
+    print(f"{'+ Zlib Entropy CR':<20} | {'-':>15} | {avg_zlib_cr:>12.2f}x")
     print("-" * 60)
     for ch in CHANNELS:
         d_avg = np.mean([v for v in dwt_psnrs[ch] if v != float('inf')])
