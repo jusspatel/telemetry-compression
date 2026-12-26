@@ -56,3 +56,49 @@ If you prefer testing via terminal, you can run the isolated evaluation suites:
 - `python evaluate_quantization_tradeoff.py` (FP32 vs PTQ vs QAT benchmarks)
 - `python advanced_evaluation.py` (Structural Similarity and Throughput testing)
 - `python src/train.py` (Retrain the model on FastF1 API data)
+
+---
+
+## Updates: Spectral + Sparse Event Codec (True Temporal Compression)
+
+Building on the original INT8 QAT Multi-Scale CNN baseline above, we explored **Spectral State Space / STU** ideas and **signal-class spectral compression** to push past the `4.9x` raw / `~7.5–8.0x` zlib bottleneck (where all `128` timesteps were still kept in the latent).
+
+### What Was Added
+
+1. **Physics-Safe Resampling (`src/preprocessing.py`):** Switched `Brake` and `nGear` resampling from `kind="linear"` to `kind="nearest"`, eliminating artificial fractional transition samples (e.g. `0.4` brake or `4.6` gear) while keeping linear interpolation for continuous channels (`Speed`, `RPM`, `Throttle`).
+2. **Standalone Binary Codec (`src/spectral_codec.py`):** Compresses each `128 × 5` (`2560 B` FP32 / `640 B` INT8) window into a self-describing byte payload with **true temporal compression (`128 → K`)**:
+   - **Continuous channels (`Speed`, `RPM`, `Throttle`):** Top-$K$ orthonormal **DCT-II** spectral modes (`DC / sqrt(L)` mean as `float16` to avoid high-RPM overflow + `int8` AC coefficients with a shared `float16` scale). Also supports optional **sparse residual spikes (`+r8`)** to patch the 8 worst error points out of 128 timestamps on sharp `Throttle` slams, plus optional **quantized RLE** (`throttle_mode="rle"`) for flat `0%`/`100%` plateaus.
+   - **Discrete channels (`Brake`, `nGear`):** Exact change-point event encoding `(initial value, transition indices, new values)`—**lossless (`inf` dB)** with zero blurring or ringing.
+   - **No zlib required:** Payloads are already densely packed; running `zlib` on top actually adds ~8–11 bytes of header overhead.
+3. **Rate–Distortion Benchmark (`evaluate_spectral_codec.py`):** Benchmarks DWT, INT8 CNN baseline, STU `Hankel K=24`, DCT sweeps, sparse spike residuals, and `RLE` throttle using real serialized wire sizes (`len(encode_window(w))`).
+4. **Updated Streamlit Dashboard (`app.py`):** Keeps all 4 original tabs and adds:
+   - Sidebar controls for spectral basis (`dct` / `hankel`), per-channel `K` sliders, `Throttle` mode (`dct` + `top-r` or `rle`), and overlay toggles.
+   - Side-by-side **CNN QAT vs Spectral + Events** metrics in **Core Metrics** and **Transient Preservation**.
+   - A new **Tab 5 (`Spectral Rate–Distortion`)** plotting CR vs PSNR across `DCT-II`, `Hankel`, `RLE`, and the `CNN INT8 + Zlib` baseline.
+   - Default preset: **`DCT (16, 52, 32)+r8`** (`~160 B`, **`~16.0x` CR**, lossless `Brake`/`nGear`).
+
+### Real-Data Benchmark (`Silverstone 2024 - SAI`, `nearest` preprocessing)
+
+| Method | Size / Window | CR (vs FP32) | vs INT8 (640 B) | Encode (ms) | Speed (dB) | RPM (dB) | Throttle (dB) | Brake (dB) | nGear (dB) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| DWT Baseline (`thr=0.05` raw) | `1476.9 B` | `1.7x` | `0.4x` | — | `215.58` | `297.95` | `247.03` | `332.56` | `inf` |
+| CNN INT8 + Zlib *(old linear-trained)* | `340.2 B` *(520 B raw)* | `7.5x` *(`4.9x` raw)* | `1.9x` | `0.446` | `28.45` | `23.04` | `24.84` | `58.45` | `22.93` |
+| Hankel `K=24` + Events *(STU ablation)* | `117.0 B` | `21.9x` | `5.0x` | `0.104` | `31.59` | `21.15` | `18.72` | `inf` | `inf` |
+| DCT `K=24` + Events | `114.0 B` | `22.4x` | `5.1x` | `0.092` | `39.32` | `26.27` | `23.14` | `inf` | `inf` |
+| DCT `K=32` + Events | `138.0 B` | `18.5x` | `4.3x` | `0.093` | `42.34` | `29.19` | `26.03` | `inf` | `inf` |
+| **DCT `(16, 52, 40)` + Events** | **`150.0 B`** | **`17.1x`** | **`4.0x`** | **`0.093`** | **`34.48`** | **`34.08`** | **`28.40`** | **`inf`** | **`inf`** |
+| **DCT `(16, 52, 32)+r8` + Events** *(app default)* | `~160.0 B` | `~16.0x` | `~4.0x` | — | **`34.48`** | **`34.08`** | **`30.90`** | **`inf`** | **`inf`** |
+
+*`DCT (16, 52, 40)` achieves **2.3× smaller size**, **4.8× faster encoding**, and higher PSNR on **all 5 channels** compared to the INT8 CNN baseline.*
+
+### What We Tested & Learned (Honest Ablations)
+
+- **Hybrid STU Encoder (`conv_small` + Hankel `STUBranch` replacing `conv_large`, *prototype removed after ablation*):** Cut trainable encoder parameters by **67.6%** (`4,696` vs `14,504`) and improved `RPM` (`+0.48 dB`) and `nGear` (`+2.23 dB`) in causal mode, but dropped `Throttle` (`-3.44 dB`) and zlib CR (`7.03x` vs `7.96x`) while keeping `raw_cr` fixed at `4.92x`. A symmetric zero-phase non-causal variant lost directionality and trailed causal mode.
+- **Hankel Basis vs DCT-II Projection:** Because STU Hankel eigenvectors decay sharply from `t = 0` (built for causal impulse responses), `Hankel K=24` (`117.0 B`) trailed `DCT K=24` (`114.0 B`) by `4.4–7.7 dB` across `Speed`, `RPM`, and `Throttle` on full 128-step windows.
+- **Gear-Ratio RPM Residual (`RPM - ratio[nGear] * Speed`):** Eliminated shift sawtooth cliffs on synthetic data, **but hurt real FastF1 `RPM` by `-13 dB`** (`21.05` vs `34.08 dB`) because `nGear` and `RPM` can shift 1 sample apart, creating `±2,000 RPM` spikes. Kept **OFF** by default (experimental toggle in the sidebar).
+- **Quantized `RLE` Throttle:** Boosted `Throttle` to **`41.27 dB` (`RLE-5%`)** and **`48.31 dB` (`RLE-2%`)**, though corner-exit ramps make it larger (`~76–89 B` for `Throttle` alone, dropping `RPM K=52` configs to `~13–14x` CR). Kept selectable in the sidebar for straight-heavy tracks like Monza.
+
+### Additional CLI Benchmark
+
+- `python evaluate_spectral_codec.py` (Full Rate–Distortion comparison: DWT vs CNN vs Hankel vs DCT vs RLE)
+- *(Note: re-run `python src/train.py` if you want to refresh `quantized_autoencoder.pth` on the new `nearest` resampling for a strictly retrained CNN baseline.)*
