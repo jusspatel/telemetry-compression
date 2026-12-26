@@ -5,4 +5,5 @@ fastf1==3.8.3
 torch==2.9.1
 matplotlib==3.10.0
 streamlit==1.58.0
+starlette<1.8
 PyWavelets

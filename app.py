@@ -394,7 +394,7 @@ with tab2:
         "CNN Corr (R)": [round(global_metrics["cnn_corrs"][ch], 4) for ch in CHANNELS],
         "Spectral Corr (R)": [round(global_metrics["spec_corrs"][ch], 4) for ch in CHANNELS],
     })
-    st.dataframe(df_metrics, use_container_width=True, hide_index=True)
+    st.dataframe(df_metrics, width="stretch", hide_index=True)
 
 
 # --- TAB 3: Transient Preservation ---
@@ -461,7 +461,7 @@ with tab3:
         "Spectral Steady MAE": [round(spc_s_mae[ch], 4) for ch in CHANNELS],
         "Spectral Transient MAE": [round(spc_t_mae[ch], 4) for ch in CHANNELS],
     })
-    st.dataframe(df_trans, use_container_width=True, hide_index=True)
+    st.dataframe(df_trans, width="stretch", hide_index=True)
 
 
 # --- TAB 4: Quantization Tradeoffs ---
@@ -492,7 +492,7 @@ with tab4:
         {"Mode": k, "Aggregate MAE": v["MAE"], "Latency (ms)": v["Latency (ms)"], "Model Size (MB)": v["Size (MB)"]}
         for k, v in tradeoffs.items()
     ])
-    st.dataframe(df_trade, use_container_width=True, hide_index=True)
+    st.dataframe(df_trade, width="stretch", hide_index=True)
 
 
 # --- TAB 5: Spectral Rate-Distortion Curve ---
@@ -611,4 +611,4 @@ with tab5:
         "Avg Continuous PSNR": cnn_avg_cont,
     })
     df_rd = pd.DataFrame(all_rows).round({"Bytes": 1, "CR": 2, "Speed": 2, "RPM": 2, "Throttle": 2, "Avg Continuous PSNR": 2})
-    st.dataframe(df_rd, use_container_width=True, hide_index=True)
+    st.dataframe(df_rd, width="stretch", hide_index=True)
