@@ -3,7 +3,9 @@ import os
 import time
 import zlib
 
-import matplotlib.pyplot as plt
+import matplotlib
+matplotlib.use("Agg")
+from matplotlib.figure import Figure
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -222,31 +224,33 @@ with tab1:
         f"{spec_bytes} B / 2560 B",
     )
 
-    fig, axes = plt.subplots(len(CHANNELS), 1, figsize=(15, 12), sharex=True)
+    fig = Figure(figsize=(14, 11), dpi=100, facecolor="white")
+    axes = fig.subplots(len(CHANNELS), 1, sharex=True)
     time_axis = np.linspace(0, WINDOW_SIZE * 0.2, WINDOW_SIZE)
     for i, ch in enumerate(CHANNELS):
-        axes[i].plot(time_axis, window[:, i], label="Original", color="black", linewidth=2)
+        axes[i].plot(time_axis, window[:, i], label="Original", color="black", linewidth=2.0, zorder=2)
         if show_dwt:
-            axes[i].plot(time_axis, reconstructed_dwt[:, i], label=f"DWT ({cr_dwt:.1f}x)", color="orange", linestyle="--", linewidth=1.3)
+            axes[i].plot(time_axis, reconstructed_dwt[:, i], label=f"DWT ({cr_dwt:.1f}x)", color="orange", linestyle="--", linewidth=1.3, zorder=3)
         if show_cnn:
-            axes[i].plot(time_axis, reconstructed_cnn[:, i], label=f"CNN QAT ({cnn_cr_w:.1f}x)", color="blue", linestyle="-.", linewidth=1.6)
+            axes[i].plot(time_axis, reconstructed_cnn[:, i], label=f"CNN QAT ({cnn_cr_w:.1f}x)", color="blue", linestyle="-.", linewidth=1.6, zorder=4)
         if show_spectral:
             axes[i].plot(
                 time_axis,
                 reconstructed_spec[:, i],
                 label=f"Spectral {spectral_basis.upper()} ({spec_cr_w:.1f}x)",
                 color="green",
-                linestyle="-",
-                alpha=0.85,
-                linewidth=1.8,
+                linestyle=":",
+                alpha=0.9,
+                linewidth=2.0,
+                zorder=5,
             )
         axes[i].set_ylabel(ch)
-        axes[i].legend(loc="upper right")
+        axes[i].legend(loc="upper right", fontsize=8)
         axes[i].grid(True, alpha=0.3)
     axes[-1].set_xlabel("Time (seconds)")
+    fig.subplots_adjust(hspace=0.22)
     fig.tight_layout()
     st.pyplot(fig)
-    plt.close(fig)
 
 
 # --- Cached Global Metrics ---
@@ -540,16 +544,16 @@ dct_rows, hankel_row, tuned_rows = compute_rd_curve(selected_track)
 with tab5:
     st.header("Spectral Rate–Distortion Curve")
     st.markdown(
-        "Compares actual serialized window size (`Bytes`) and Compression Ratio (`vs FP32 2560 B`) "
-        "against average continuous-channel PSNR (`Speed`, `RPM`, `Throttle`). "
-        "Upper-left on the Bytes plot (and upper-right on the CR plot) is better."
+        "Compares Compression Ratio (`vs FP32 2560 B`) against average continuous-channel PSNR "
+        "(`Speed`, `RPM`, `Throttle`). **Upper-right is better** on the left chart."
     )
 
     cnn_avg_cont = float(
         np.mean([global_metrics["cnn_psnrs"][ch] for ch in ("Speed", "RPM", "Throttle")])
     )
 
-    fig_rd, (ax_cr, ax_ch) = plt.subplots(1, 2, figsize=(14, 5))
+    fig_rd = Figure(figsize=(14, 5.2), dpi=100, facecolor="white")
+    ax_cr, ax_ch = fig_rd.subplots(1, 2)
 
     # Left: CR vs Avg Continuous PSNR
     ax_cr.plot(
@@ -560,8 +564,16 @@ with tab5:
         linewidth=2,
         label="DCT-II + Events (K=8..32)",
     )
-    for r in dct_rows:
-        ax_cr.annotate(r["Label"].replace("DCT ", ""), (r["CR"], r["Avg Continuous PSNR"]), textcoords="offset points", xytext=(0, 7), ha="center", fontsize=8)
+    offsets = [(0, 8), (0, -13), (0, 8), (0, -13), (0, 8), (0, 8)]
+    for r, (dx, dy) in zip(dct_rows, offsets):
+        ax_cr.annotate(
+            r["Label"].replace("DCT ", ""),
+            (r["CR"], r["Avg Continuous PSNR"]),
+            textcoords="offset points",
+            xytext=(dx, dy),
+            ha="center",
+            fontsize=8,
+        )
     colors_tuned = ["orange", "teal", "purple"]
     markers_tuned = ["s", "D", "^"]
     for tr, col, mk in zip(tuned_rows, colors_tuned, markers_tuned):
@@ -570,9 +582,9 @@ with tab5:
     ax_cr.scatter([global_metrics["cnn_zlib_cr"]], [cnn_avg_cont], color="blue", s=110, marker="*", zorder=5, label="CNN INT8 + Zlib Baseline")
     ax_cr.set_xlabel("Compression Ratio (vs FP32 2560 B)")
     ax_cr.set_ylabel("Avg Continuous PSNR (dB)")
-    ax_cr.set_title("Rate–Distortion: DCT vs RLE vs Hankel vs CNN")
+    ax_cr.set_title("Rate-Distortion: DCT vs RLE vs Hankel vs CNN")
     ax_cr.grid(True, alpha=0.3)
-    ax_cr.legend(fontsize=8)
+    ax_cr.legend(fontsize=8, loc="upper right", framealpha=0.9)
 
     # Right: Per-channel PSNR vs K (DCT sweep)
     ks = [8, 12, 16, 20, 24, 32]
@@ -583,11 +595,10 @@ with tab5:
     ax_ch.set_ylabel("PSNR (dB)")
     ax_ch.set_title("Per-Channel Fidelity vs Spectral Modes (DCT-II)")
     ax_ch.grid(True, alpha=0.3)
-    ax_ch.legend()
+    ax_ch.legend(fontsize=8, loc="lower right", framealpha=0.9)
 
-    fig_rd.tight_layout()
+    fig_rd.tight_layout(pad=1.5)
     st.pyplot(fig_rd)
-    plt.close(fig_rd)
 
     all_rows = dct_rows + tuned_rows + [hankel_row]
     all_rows.append({
