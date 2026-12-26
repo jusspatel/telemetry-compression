@@ -35,7 +35,7 @@ def train():
     sessions = [
         (2024, 'Monaco', 'R', 'LEC'),
         (2024, 'Monza', 'R', 'LEC'),
-        (2024, 'Spa', 'R', 'LEC'),
+        (2024, 'Spa-Francorchamps', 'R', 'LEC'),
         (2024, 'Silverstone', 'R', 'LEC'),
     ]
     all_processed = []

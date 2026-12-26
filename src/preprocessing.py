@@ -42,10 +42,12 @@ def resample_lap(lap_df: pd.DataFrame) -> pd.DataFrame:
 
     for channel in CHANNELS:
 
+        interp_kind = "nearest" if channel in ("Brake", "nGear") else "linear"
+
         interpolator = interp1d(
             time_sec,
             lap_df[channel],
-            kind="linear",
+            kind=interp_kind,
             bounds_error=False,
             fill_value="extrapolate"
         )
