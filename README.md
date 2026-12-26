@@ -81,97 +81,45 @@ Building on the original INT8 QAT Multi-Scale CNN baseline above, we explored **
 
 ```mermaid
 flowchart LR
-    RAW[/"Raw Telemetry Window\n5 ch x 128 steps | 2560 B FP32"/]
+    RAW["Raw Window\n5 ch x 128 | 2560 B"]
 
-    subgraph PREP["Preprocessing (5 Hz Resample)"]
-        PL["Linear Interpolation\nSpeed, RPM, Throttle"]
-        PN["Nearest-Neighbor\nBrake, nGear (no fake fractions)"]
+    subgraph PREP["Resample (5 Hz)"]
+        PL["Linear\nSpeed, RPM, Throttle"]
+        PN["Nearest\nBrake, nGear"]
     end
 
-    subgraph ENC["Encoder - Spectral + Event Codec (Edge CPU, ~0.09 ms)"]
+    subgraph ENC["Encoder"]
         direction TB
-        subgraph CONT_E["Continuous Inertial Path"]
-            ES["Speed -> DCT-II (K=16)\nfp16 mean + 15 int8 AC = 19 B"]
-            ER["RPM -> DCT-II (K=52)\nfp16 mean + 51 int8 AC = 55 B"]
-            ET["Throttle -> DCT-II (K=32)\n+ Top-8 Spike Patch (+r8) = 53 B"]
-            ERLE["Optional: Throttle RLE (2% / 5%)\nfor flat straights (Monza)"]
-        end
-        subgraph DISC_E["Discrete Event Path (Lossless)"]
-            EB["Brake {0, 1}\nChange-Point Events (~5-10 B)"]
-            EG["nGear {1..8}\nChange-Point Events (~15-20 B)"]
-        end
+        EC["DCT-II + Quantize\nSpeed (16), RPM (52), Throttle (32 + r8)"]
+        ERLE["Optional: Throttle RLE"]
+        ED["Change-Point Events\nBrake, nGear"]
     end
 
-    subgraph WIRE["Bottleneck - Self-Describing Binary Payload"]
-        PK[("Binary Packet\n8 B Header + Streams\n~160 B | ~16.0x CR\n(no Zlib needed)")]
-    end
+    PK[("Binary Packet\n~160 B | ~16x CR")]
 
-    subgraph DEC["Decoder - Inverse Spectral + Event Codec (Pit Wall)"]
+    subgraph DEC["Decoder"]
         direction TB
-        subgraph CONT_D["Continuous Reconstruction"]
-            DS["Dequantize + Inverse DCT-II\nSpeed (34.48 dB)"]
-            DR["Dequantize + Inverse DCT-II\nRPM (34.08 dB)"]
-            DT["Dequantize + Inverse DCT-II\n+ Add 8 Spike Fixes (30.90 dB)"]
-        end
-        subgraph DISC_D["Discrete Replay"]
-            DB["Event Replay\nBrake (Lossless, inf dB)"]
-            DG["Event Replay\nnGear (Lossless, inf dB)"]
-        end
+        DC["Inverse DCT-II\nSpeed, RPM, Throttle (+r8)"]
+        DD["Event Replay\nBrake, nGear"]
     end
 
-    subgraph PHYS["Physics Bounding Layer"]
-        PT["Throttle: Clip 0 to 100"]
-        PS["Speed: Clip 0 to 400\nRPM: Clip 0 to 18000"]
-        PB["Brake & nGear:\nExact Pass-through"]
-    end
+    BND["Range Clamping\nThrottle 0-100 | Speed 0-400\nRPM 0-18000 | Brake & nGear exact"]
+    OUT["Reconstructed Window\n5 ch x 128"]
 
-    OUT[/"Reconstructed Telemetry\n5 ch x 128 steps"/]
+    RAW --> PL --> EC --> PK
+    PL -.-> ERLE -.-> PK
+    RAW --> PN --> ED --> PK
 
-    RAW --> PL
-    RAW --> PN
-
-    PL --> ES
-    PL --> ER
-    PL --> ET
-    PL -.-> ERLE
-    PN --> EB
-    PN --> EG
-
-    ES --> PK
-    ER --> PK
-    ET --> PK
-    ERLE -.-> PK
-    EB --> PK
-    EG --> PK
-
-    PK --> DS
-    PK --> DR
-    PK --> DT
-    PK --> DB
-    PK --> DG
-
-    DS --> PS
-    DR --> PS
-    DT --> PT
-    DB --> PB
-    DG --> PB
-
-    PS --> OUT
-    PT --> OUT
-    PB --> OUT
+    PK --> DC --> BND --> OUT
+    PK --> DD --> BND
 
     style RAW fill:#2f3640,stroke:#7f8fa6,color:#f5f6fa
     style OUT fill:#2f3640,stroke:#7f8fa6,color:#f5f6fa
     style PREP fill:#1f2937,stroke:#6b7280,color:#f3f4f6
     style ENC fill:#12263f,stroke:#3b82f6,color:#e5e7eb
-    style CONT_E fill:#162d4a,stroke:#60a5fa,color:#dbeafe
-    style DISC_E fill:#1b2c44,stroke:#38bdf8,color:#e0f2fe
-    style WIRE fill:#43250f,stroke:#f97316,color:#ffedd5
     style PK fill:#7c2d12,stroke:#fb923c,color:#fff7ed
     style DEC fill:#12263f,stroke:#3b82f6,color:#e5e7eb
-    style CONT_D fill:#162d4a,stroke:#60a5fa,color:#dbeafe
-    style DISC_D fill:#1b2c44,stroke:#38bdf8,color:#e0f2fe
-    style PHYS fill:#0f3a24,stroke:#22c55e,color:#dcfce7
+    style BND fill:#0f3a24,stroke:#22c55e,color:#dcfce7
 ```
 
 *(Dashed line shows the optional `RLE` throttle path selectable in the Streamlit sidebar; swap `K=32 + r8` for `K=40` for the fixed `150 B` / `17.1x` CR preset.)*
