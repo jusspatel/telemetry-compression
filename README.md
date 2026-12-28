@@ -134,9 +134,11 @@ flowchart LR
 | DCT `K=24` + Events | `114.0 B` | `22.4x` | `5.1x` | `0.092` | `39.32` | `26.27` | `23.14` | `inf` | `inf` |
 | DCT `K=32` + Events | `138.0 B` | `18.5x` | `4.3x` | `0.093` | `42.34` | `29.19` | `26.03` | `inf` | `inf` |
 | **DCT `(16, 52, 40)` + Events** | **`150.0 B`** | **`17.1x`** | **`4.0x`** | **`0.093`** | **`34.48`** | **`34.08`** | **`28.40`** | **`inf`** | **`inf`** |
-| **DCT `(16, 52, 32)+r8` + Events** *(app default)* | `~160.0 B` | `~16.0x` | `~4.0x` | — | **`34.48`** | **`34.08`** | **`30.90`** | **`inf`** | **`inf`** |
+| **DCT `(16, 52, 32)+r8` + Events** | `160.0 B` | `16.0x` | `4.0x` | `0.237` | `34.48` | `34.08` | `30.90` | `inf` | `inf` |
+| **JPEG-DCT `(16, 52, 32)+r8`** *(app default)* | **`143.0 B`** | **`17.9x`** | **`4.5x`** | `0.396` | **`34.42`** | **`32.94`** | **`30.76`** | **`inf`** | **`inf`** |
+| **JPEG-DCT `(16, 52, 40)` tight** | **`122.0 B`** | **`21.0x`** | **`5.2x`** | `0.272` | **`34.01`** | **`32.91`** | **`27.71`** | **`inf`** | **`inf`** |
 
-*`DCT (16, 52, 40)` achieves **2.3× smaller size**, **4.8× faster encoding**, and higher PSNR on **all 5 channels** compared to the INT8 CNN baseline.*
+*`JPEG-DCT` (`src/jpeg_dct_codec.py`) packs low/mid/high DCT waves into `8 / 5 / 3–4` bits with per-band `float16` scales—saving **17–28 B/window** over uniform `int8` DCT with no training or codebook, and holding steady at **`20.7–21.0x` CR** across Silverstone (`122.0 B`), Spain (`123.4 B`), and Monaco (`123.8 B`).*
 
 ### What We Tested & Learned (Honest Ablations)
 
@@ -144,8 +146,13 @@ flowchart LR
 - **Hankel Basis vs DCT-II Projection:** Because STU Hankel eigenvectors decay sharply from `t = 0` (built for causal impulse responses), `Hankel K=24` (`117.0 B`) trailed `DCT K=24` (`114.0 B`) by `4.4–7.7 dB` across `Speed`, `RPM`, and `Throttle` on full 128-step windows.
 - **Gear-Ratio RPM Residual (`RPM - ratio[nGear] * Speed`):** Eliminated shift sawtooth cliffs on synthetic data, **but hurt real FastF1 `RPM` by `-13 dB`** (`21.05` vs `34.08 dB`) because `nGear` and `RPM` can shift 1 sample apart, creating `±2,000 RPM` spikes. Kept **OFF** by default (experimental toggle in the sidebar).
 - **Quantized `RLE` Throttle:** Boosted `Throttle` to **`41.27 dB` (`RLE-5%`)** and **`48.31 dB` (`RLE-2%`)**, though corner-exit ramps make it larger (`~76–89 B` for `Throttle` alone, dropping `RPM K=52` configs to `~13–14x` CR). Kept selectable in the sidebar for straight-heavy tracks like Monza.
+- **RVQ Codebooks & Reference-Lap Delta *(experimental, excluded from dashboard for now)*:**
+  - `RVQ` (`src/rvq_codec.py`) hit `27.5–69.1x` on Silverstone and held up on Spain, **but collapsed on unseen Monaco** (`RPM 4.22 dB`) due to out-of-distribution low-speed street-circuit shapes.
+  - `Reference-Lap Delta` (`src/ref_lap_codec.py`) reached `21.0–29.2x` on Silverstone laps, but even with same-driver early-lap references and `+r24` spike patches, `RPM`/`Throttle` trailed `JPEG-DCT` at the same `21.0x` CR due to lap-to-lap braking-point drift.
 
 ### Additional CLI Benchmark
 
 - `python evaluate_spectral_codec.py` (Full Rate–Distortion comparison: DWT vs CNN vs Hankel vs DCT vs RLE)
+- `python evaluate_advanced_codecs.py` (Compares `JPEG-DCT`, `Ref-Lap Delta`, and `RVQ` against uniform `int8` DCT)
+- `python evaluate_rvq_generalization.py` (Unseen-track `RVQ` stress test on Spain/Monaco + `Ref-Lap` ablation)
 - *(Note: re-run `python src/train.py` if you want to refresh `quantized_autoencoder.pth` on the new `nearest` resampling for a strictly retrained CNN baseline.)*
