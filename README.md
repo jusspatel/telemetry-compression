@@ -152,6 +152,7 @@ flowchart LR
 - **Gear-Ratio RPM Residual (`RPM - ratio[nGear] * Speed`):** Eliminated shift sawtooth cliffs on synthetic data, **but hurt real FastF1 `RPM` by `-13 dB`** (`21.05` vs `34.08 dB`) because `nGear` and `RPM` can shift 1 sample apart, creating `±2,000 RPM` spikes. Kept **OFF** by default (experimental toggle in the sidebar).
 - **Quantized `RLE` Throttle:** Boosted `Throttle` to **`41.27 dB` (`RLE-5%`)** and **`48.31 dB` (`RLE-2%`)**, though corner-exit ramps make it larger (`~76–89 B` for `Throttle` alone, dropping `RPM K=52` configs to `~13–14x` CR). Kept selectable in the sidebar for straight-heavy tracks like Monza.
 - **Throttle Anti-Ringing Ablation (`evaluate_throttle_antiring.py`):** Lanczos spectral tapering hurt `Throttle` by **`-6.6 dB`** (softened sharp cliffs); edge-aware 3-tap median gave a free `+0.4–0.5 dB`; **`3-State + 5-bit partial`** beat both decisively (**`+12.7` to `+14.1 dB`**, `FlatMax 7.9% → 0.3%`, hard `±1.6%` max ramp error, 24% faster).
+- **RPM `SDT` Ablation (`evaluate_rpm_sdt.py`):** Swinging Door Trending removed ringing and nearly halved worst-case spikes (`MaxErr 367 → 197 RPM` at `tol=200`), **but used ~2× more bytes** than `JPEG-DCT K=52 + rANS` (`63.1–73.9 B` vs `36.2–37.4 B`) for similar PSNR. Kept `JPEG-DCT + rANS` for `RPM`.
 - **RVQ Codebooks & Reference-Lap Delta *(experimental, excluded from dashboard for now)*:**
   - `RVQ` (`src/rvq_codec.py`) hit `27.5–69.1x` on Silverstone and held up on Spain, **but collapsed on unseen Monaco** (`RPM 4.22 dB`) due to out-of-distribution low-speed street-circuit shapes.
   - `Reference-Lap Delta` (`src/ref_lap_codec.py`) reached `21.0–29.2x` on Silverstone laps, but even with same-driver early-lap references and `+r24` spike patches, `RPM`/`Throttle` trailed `JPEG-DCT` at the same `21.0x` CR due to lap-to-lap braking-point drift.
@@ -162,4 +163,6 @@ flowchart LR
 - `python evaluate_advanced_codecs.py` (Compares `JPEG-DCT`, `Ref-Lap Delta`, and `RVQ` against uniform `int8` DCT)
 - `python evaluate_rvq_generalization.py` (Unseen-track `RVQ` stress test on Spain/Monaco + `Ref-Lap` ablation)
 - `python evaluate_rans.py` (Benchmarks lossless `rANS` on top of `JPEG-DCT` across Silverstone, Spain, and Monaco)
+- `python evaluate_throttle_antiring.py` (Compares Lanczos, edge-aware median, and 3-State partial encoding for `Throttle`)
+- `python evaluate_rpm_sdt.py` (Head-to-head `RPM` benchmark: `JPEG-DCT + rANS` vs `SDT`)
 - *(Note: re-run `python src/train.py` if you want to refresh `quantized_autoencoder.pth` on the new `nearest` resampling for a strictly retrained CNN baseline.)*
