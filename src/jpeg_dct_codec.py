@@ -250,6 +250,9 @@ def decode_jpeg_window(payload: bytes, cfg: JpegCodecConfig | None = None) -> np
         throttle = throttle + patch
         if use_bounds:
             throttle = np.clip(throttle, 0.0, 100.0)
+    if use_bounds:
+        throttle = np.where(throttle <= 2.5, 0.0, throttle)
+        throttle = np.where(throttle >= 97.5, 100.0, throttle)
 
     brake, offset = _unpack_binary_events(payload, offset, seq_len)
     gear, offset = _unpack_int_events(payload, offset, seq_len)

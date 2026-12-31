@@ -90,27 +90,29 @@ flowchart LR
 
     subgraph ENC["Encoder"]
         direction TB
-        EC["DCT-II + Quantize\nSpeed (16), RPM (52), Throttle (32 + r8)"]
-        ERLE["Optional: Throttle RLE"]
+        EC["JPEG-DCT + rANS\nSpeed (16), RPM (52)"]
+        ET["3-State + 5-bit Partial\nThrottle (zero ringing)"]
         ED["Change-Point Events\nBrake, nGear"]
     end
 
-    PK[("Binary Packet\n~160 B | ~16x CR")]
+    PK[("Binary Packet\n~136 B | ~18.9x CR")]
 
     subgraph DEC["Decoder"]
         direction TB
-        DC["Inverse DCT-II\nSpeed, RPM, Throttle (+r8)"]
+        DC["rANS + Inverse DCT-II\nSpeed, RPM"]
+        DT["State Map + 5-bit Fill\nThrottle"]
         DD["Event Replay\nBrake, nGear"]
     end
 
-    BND["Range Clamping\nThrottle 0-100 | Speed 0-400\nRPM 0-18000 | Brake & nGear exact"]
+    BND["Range Clamping\nSpeed 0-400 | RPM 0-18000\nBrake & nGear exact | Throttle 0-100"]
     OUT["Reconstructed Window\n5 ch x 128"]
 
     RAW --> PL --> EC --> PK
-    PL -.-> ERLE -.-> PK
+    PL --> ET --> PK
     RAW --> PN --> ED --> PK
 
     PK --> DC --> BND --> OUT
+    PK --> DT --> BND
     PK --> DD --> BND
 
     style RAW fill:#2f3640,stroke:#7f8fa6,color:#f5f6fa
@@ -122,7 +124,7 @@ flowchart LR
     style BND fill:#0f3a24,stroke:#22c55e,color:#dcfce7
 ```
 
-*(Dashed line shows the optional `RLE` throttle path selectable in the Streamlit sidebar; swap `K=32 + r8` for `K=40` for the fixed `150 B` / `17.1x` CR preset.)*
+*(The Streamlit sidebar also lets you switch Throttle back to `DCT + r8` or `RLE`, and toggle `JPEG-DCT` / `rANS` on or off for live ablations.)*
 
 ### Real-Data Benchmark (`Silverstone 2024 - SAI`, `nearest` preprocessing)
 
@@ -135,10 +137,13 @@ flowchart LR
 | DCT `K=32` + Events | `138.0 B` | `18.5x` | `4.3x` | `0.093` | `42.34` | `29.19` | `26.03` | `inf` | `inf` |
 | **DCT `(16, 52, 40)` + Events** | **`150.0 B`** | **`17.1x`** | **`4.0x`** | **`0.093`** | **`34.48`** | **`34.08`** | **`28.40`** | **`inf`** | **`inf`** |
 | **DCT `(16, 52, 32)+r8` + Events** | `160.0 B` | `16.0x` | `4.0x` | `0.237` | `34.48` | `34.08` | `30.90` | `inf` | `inf` |
-| **JPEG-DCT `(16, 52, 32)+r8`** *(app default)* | **`143.0 B`** | **`17.9x`** | **`4.5x`** | `0.396` | **`34.42`** | **`32.94`** | **`30.76`** | **`inf`** | **`inf`** |
-| **JPEG-DCT `(16, 52, 40)` tight** | **`122.0 B`** | **`21.0x`** | **`5.2x`** | `0.272` | **`34.01`** | **`32.91`** | **`27.71`** | **`inf`** | **`inf`** |
+| **JPEG-DCT `(16, 52, 32)+r8`** | `143.0 B` | `17.9x` | `4.5x` | `0.178` | `34.42` | `32.94` | `30.76` | `inf` | `inf` |
+| **JPEG-DCT `(16, 52, 40)` tight** | `122.0 B` | `21.0x` | `5.2x` | `0.133` | `34.01` | `32.91` | `27.71` | `inf` | `inf` |
+| **JPEG-DCT + rANS `(16, 52, 32)+r8`** | `135.3 B` | `18.9x` | `4.7x` | `0.189` | `34.42` | `32.94` | `30.93` | `inf` | `inf` |
+| **JPEG-DCT + rANS `(16, 52, 40)` tight** | **`113.6 B`** | **`22.5x`** | **`5.6x`** | `0.152` | `34.01` | `32.91` | `27.79` | `inf` | `inf` |
+| **rANS + 3-State 5-bit Throttle** *(app default)* | **`135.6 B`** | **`18.9x`** | **`4.7x`** | **`0.144`** | **`34.42`** | **`32.94`** | **`44.82`** | **`inf`** | **`inf`** |
 
-*`JPEG-DCT` (`src/jpeg_dct_codec.py`) packs low/mid/high DCT waves into `8 / 5 / 3–4` bits with per-band `float16` scales—saving **17–28 B/window** over uniform `int8` DCT with no training or codebook, and holding steady at **`20.7–21.0x` CR** across Silverstone (`122.0 B`), Spain (`123.4 B`), and Monaco (`123.8 B`).*
+*`JPEG-DCT` (`src/jpeg_dct_codec.py`) packs low/mid/high DCT waves into `8 / 5 / 3–4` bits with per-band `float16` scales; lossless **`rANS`** (`src/rans_jpeg_codec.py`) shrinks AC symbols another **5.0–8.4%** with zero quality loss. Replacing DCT on `Throttle` with **`3-State + 5-bit partial`** eliminates Gibbs ringing completely (`FlatMax 7.9% → 0.3%`), boosts `Throttle` by **`+12.7` to `+14.1 dB`** across Silverstone (`44.82 dB`), unseen Spain (`138.7 B`, **`18.5x`**, `44.57 dB`), and unseen Monaco (`135.9 B`, **`18.8x`**, `41.50 dB`), and runs **24% faster** (`0.144 ms`).*
 
 ### What We Tested & Learned (Honest Ablations)
 
@@ -146,6 +151,7 @@ flowchart LR
 - **Hankel Basis vs DCT-II Projection:** Because STU Hankel eigenvectors decay sharply from `t = 0` (built for causal impulse responses), `Hankel K=24` (`117.0 B`) trailed `DCT K=24` (`114.0 B`) by `4.4–7.7 dB` across `Speed`, `RPM`, and `Throttle` on full 128-step windows.
 - **Gear-Ratio RPM Residual (`RPM - ratio[nGear] * Speed`):** Eliminated shift sawtooth cliffs on synthetic data, **but hurt real FastF1 `RPM` by `-13 dB`** (`21.05` vs `34.08 dB`) because `nGear` and `RPM` can shift 1 sample apart, creating `±2,000 RPM` spikes. Kept **OFF** by default (experimental toggle in the sidebar).
 - **Quantized `RLE` Throttle:** Boosted `Throttle` to **`41.27 dB` (`RLE-5%`)** and **`48.31 dB` (`RLE-2%`)**, though corner-exit ramps make it larger (`~76–89 B` for `Throttle` alone, dropping `RPM K=52` configs to `~13–14x` CR). Kept selectable in the sidebar for straight-heavy tracks like Monza.
+- **Throttle Anti-Ringing Ablation (`evaluate_throttle_antiring.py`):** Lanczos spectral tapering hurt `Throttle` by **`-6.6 dB`** (softened sharp cliffs); edge-aware 3-tap median gave a free `+0.4–0.5 dB`; **`3-State + 5-bit partial`** beat both decisively (**`+12.7` to `+14.1 dB`**, `FlatMax 7.9% → 0.3%`, hard `±1.6%` max ramp error, 24% faster).
 - **RVQ Codebooks & Reference-Lap Delta *(experimental, excluded from dashboard for now)*:**
   - `RVQ` (`src/rvq_codec.py`) hit `27.5–69.1x` on Silverstone and held up on Spain, **but collapsed on unseen Monaco** (`RPM 4.22 dB`) due to out-of-distribution low-speed street-circuit shapes.
   - `Reference-Lap Delta` (`src/ref_lap_codec.py`) reached `21.0–29.2x` on Silverstone laps, but even with same-driver early-lap references and `+r24` spike patches, `RPM`/`Throttle` trailed `JPEG-DCT` at the same `21.0x` CR due to lap-to-lap braking-point drift.
@@ -155,4 +161,5 @@ flowchart LR
 - `python evaluate_spectral_codec.py` (Full Rate–Distortion comparison: DWT vs CNN vs Hankel vs DCT vs RLE)
 - `python evaluate_advanced_codecs.py` (Compares `JPEG-DCT`, `Ref-Lap Delta`, and `RVQ` against uniform `int8` DCT)
 - `python evaluate_rvq_generalization.py` (Unseen-track `RVQ` stress test on Spain/Monaco + `Ref-Lap` ablation)
+- `python evaluate_rans.py` (Benchmarks lossless `rANS` on top of `JPEG-DCT` across Silverstone, Spain, and Monaco)
 - *(Note: re-run `python src/train.py` if you want to refresh `quantized_autoencoder.pth` on the new `nearest` resampling for a strictly retrained CNN baseline.)*

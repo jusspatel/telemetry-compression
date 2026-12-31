@@ -416,6 +416,9 @@ def decode_window(
             throttle = throttle + patch
             if use_bounds:
                 throttle = np.clip(throttle, 0.0, 100.0)
+        if use_bounds:
+            throttle = np.where(throttle <= 2.5, 0.0, throttle)
+            throttle = np.where(throttle >= 97.5, 100.0, throttle)
 
     brake, offset = _unpack_binary_events(buf, offset, seq_len)
     gear, offset = _unpack_int_events(buf, offset, seq_len)

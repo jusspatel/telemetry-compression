@@ -124,6 +124,31 @@ def main() -> None:
     print("-- Preset B: (16, 52, 40) tight --")
     for label, ws in test_sets:
         eval_pair(label, ws, tight_j, tight_r, tabs_tight)
+    print("-" * 112)
+    print("-- Preset C: JPEG-DCT + rANS + 3-State 5-bit Throttle (zero ringing!) --")
+    cfg_3s5 = RANSJpegConfig(k_speed=16, k_rpm=52, throttle_mode="3state", throttle_partial_bits=5)
+    for label, ws in test_sets:
+        orig_b = WINDOW_SIZE * len(CHANNELS) * 4
+        sizes, times = [], []
+        ps = {ch: [] for ch in CHANNELS}
+        for w in ws:
+            w32 = w.astype(np.float32)
+            t0 = time.perf_counter()
+            p = encode_rans_jpeg_window(w32, tabs_def, cfg_3s5)
+            times.append((time.perf_counter() - t0) * 1000.0)
+            r = decode_rans_jpeg_window(p, tabs_def, cfg_3s5)
+            sizes.append(len(p))
+            for i, ch in enumerate(CHANNELS):
+                ps[ch].append(psnr(w32[:, i], r[:, i]))
+        avg_b = float(np.mean(sizes))
+        def ap(ch):
+            f = [v for v in ps[ch] if v != float("inf")]
+            return float(np.mean(f)) if f else float("inf")
+        print(
+            f"{label + ' + 3-State 5b':<30} | {avg_b:6.1f} | {orig_b/avg_b:5.1f}x | {(orig_b/4)/avg_b:4.1f}x | "
+            f"{fmt(ap('Speed'))} | {fmt(ap('RPM'))} | {fmt(ap('Throttle'))} | "
+            f"{fmt(ap('Brake'))} | {fmt(ap('nGear'))} | {float(np.mean(times)):6.3f}"
+        )
     print("=" * 112)
 
 

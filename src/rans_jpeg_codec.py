@@ -24,6 +24,8 @@ from src.jpeg_dct_codec import (
     DEFAULT_BANDS_RPM,
     DEFAULT_BANDS_SPEED,
     DEFAULT_BANDS_THROTTLE,
+    _BitReader,
+    _BitWriter,
     _slice_bands,
 )
 from src.spectral_codec import (
@@ -121,17 +123,93 @@ def rans_decode(data: bytes, tables: list[RANSTable]) -> list[int]:
     return decoded
 
 
+FLAG_PHYSICS_BOUNDS = 1 << 0
+FLAG_THR_3STATE = 1 << 1
+
+
 @dataclass
 class RANSJpegConfig:
     k_speed: int = 16
     k_rpm: int = 52
     k_throttle: int = 32
     throttle_top_r: int = 8
+    throttle_mode: str = "dct"       # "dct" or "3state"
+    throttle_partial_bits: int = 5   # used when throttle_mode == "3state" (5 -> +-1.6% max error)
     bands_speed: tuple[tuple[int, int], ...] = field(default_factory=lambda: DEFAULT_BANDS_SPEED)
     bands_rpm: tuple[tuple[int, int], ...] = field(default_factory=lambda: DEFAULT_BANDS_RPM)
     bands_throttle: tuple[tuple[int, int], ...] = field(default_factory=lambda: DEFAULT_BANDS_THROTTLE)
     seq_len: int = WINDOW_SIZE
     use_physics_bounds: bool = True
+
+
+def _pack_throttle_3state(thr: np.ndarray, nbits: int) -> bytes:
+    """
+    Exact 3-state change-point map (0=OFF, 1=PARTIAL, 2=FULL) with 2-bit packed
+    state labels + direct nbits packing of ONLY the partial-throttle samples.
+    Zero cosine waves -> zero Gibbs ringing anywhere on Throttle.
+    """
+    t = np.clip(thr.astype(np.float32), 0.0, 100.0)
+    states = np.ones(len(t), dtype=np.uint8)
+    states[t <= 0.5] = 0
+    states[t >= 99.5] = 2
+
+    init = int(states[0])
+    chg_idx = np.nonzero(states[1:] != states[:-1])[0] + 1
+    chg_val = states[chg_idx]
+    n_chg = len(chg_idx)
+    packed_vals = bytearray((n_chg + 3) // 4)
+    for i, v in enumerate(chg_val):
+        packed_vals[i // 4] |= (int(v) & 0x03) << (2 * (i % 4))
+
+    mask_bytes = bytes([init, n_chg]) + chg_idx.astype(np.uint8).tobytes() + bytes(packed_vals)
+
+    partial_pos = np.nonzero(states == 1)[0]
+    if len(partial_pos) == 0:
+        return mask_bytes
+
+    levels = (1 << nbits) - 1
+    q = np.clip(np.rint(t[partial_pos] / 100.0 * levels), 0, levels).astype(np.int32)
+    bw = _BitWriter()
+    for val in q:
+        bw.write(int(val), nbits)
+    return mask_bytes + bw.finish()
+
+
+def _unpack_throttle_3state(buf: bytes, offset: int, seq_len: int, nbits: int) -> tuple[np.ndarray, int]:
+    init = buf[offset]
+    n_chg = buf[offset + 1]
+    offset += 2
+    chg_idx = np.frombuffer(buf, dtype=np.uint8, count=n_chg, offset=offset)
+    offset += n_chg
+    n_val_bytes = (n_chg + 3) // 4
+    packed_vals = buf[offset : offset + n_val_bytes]
+    offset += n_val_bytes
+
+    states = np.empty(seq_len, dtype=np.uint8)
+    cur = init
+    prev = 0
+    for i, idx in enumerate(chg_idx):
+        idx_i = int(idx)
+        states[prev:idx_i] = cur
+        cur = (packed_vals[i // 4] >> (2 * (i % 4))) & 0x03
+        prev = idx_i
+    states[prev:] = cur
+
+    out = np.empty(seq_len, dtype=np.float32)
+    out[states == 0] = 0.0
+    out[states == 2] = 100.0
+
+    partial_pos = np.nonzero(states == 1)[0]
+    n_p = len(partial_pos)
+    if n_p > 0:
+        n_raw_bytes = (n_p * nbits + 7) // 8
+        br = _BitReader(buf[offset : offset + n_raw_bytes])
+        offset += n_raw_bytes
+        levels = float((1 << nbits) - 1)
+        vals = np.array([br.read(nbits) for _ in range(n_p)], dtype=np.float32) * (100.0 / levels)
+        out[partial_pos] = np.clip(vals, 0.0, 100.0)
+
+    return out, offset
 
 
 def _quantize_channel_banded(x: np.ndarray, k: int, bands: tuple[tuple[int, int], ...]):
@@ -200,52 +278,63 @@ def fit_rans_tables(windows: list[np.ndarray], cfg: RANSJpegConfig | None = None
 
 
 def encode_rans_jpeg_window(window: np.ndarray, tables: dict[int, RANSTable], cfg: RANSJpegConfig | None = None) -> bytes:
-    """Encode a (seq_len, 5) window using JPEG-DCT + lossless rANS over all AC symbols."""
+    """Encode a (seq_len, 5) window using JPEG-DCT + lossless rANS (+ optional 3-state Throttle)."""
     cfg = cfg or RANSJpegConfig()
     s_i, r_i, t_i = CHANNELS.index("Speed"), CHANNELS.index("RPM"), CHANNELS.index("Throttle")
     b_i, g_i = CHANNELS.index("Brake"), CHANNELS.index("nGear")
+    use_3state = cfg.throttle_mode == "3state"
 
     dc_s, sc_s, syms_s = _quantize_channel_banded(window[:, s_i], cfg.k_speed, cfg.bands_speed)
     dc_r, sc_r, syms_r = _quantize_channel_banded(window[:, r_i], cfg.k_rpm, cfg.bands_rpm)
-    dc_t, sc_t, syms_t = _quantize_channel_banded(window[:, t_i], cfg.k_throttle, cfg.bands_throttle)
 
-    # Single shared rANS stream across all 3 channels (saves 8 bytes of state headers!)
-    all_pairs = [(sym, tables[nbits]) for (sym, nbits) in (syms_s + syms_r + syms_t)]
-    rans_bytes = rans_encode(all_pairs)
+    flags = (FLAG_PHYSICS_BOUNDS if cfg.use_physics_bounds else 0) | (FLAG_THR_3STATE if use_3state else 0)
 
-    # Header + per-channel DC & band scales
-    flags = 1 if cfg.use_physics_bounds else 0
-    header = struct.pack("<HBBBBB", cfg.seq_len, cfg.k_speed, cfg.k_rpm, cfg.k_throttle, cfg.throttle_top_r, flags)
-    meta = b""
-    for dc, sc in ((dc_s, sc_s), (dc_r, sc_r), (dc_t, sc_t)):
-        meta += struct.pack(f"<eB{len(sc)}e", dc, len(sc), *sc)
-
-    rans_block = struct.pack("<H", len(rans_bytes)) + rans_bytes
-
-    if cfg.throttle_top_r > 0:
-        t_ints = [s for (s, _) in syms_t]
-        rec_t = _reconstruct_channel_banded(dc_t, sc_t, t_ints, cfg.seq_len, cfg.k_throttle, cfg.bands_throttle)
-        if cfg.use_physics_bounds:
-            rec_t = np.clip(rec_t, 0.0, 100.0)
-        p_t_res = _pack_sparse_residual(window[:, t_i].astype(np.float32), rec_t, cfg.throttle_top_r)
+    if use_3state:
+        # rANS covers Speed + RPM AC symbols; Throttle uses exact 3-state + nbits partial
+        all_pairs = [(sym, tables[nbits]) for (sym, nbits) in (syms_s + syms_r)]
+        rans_bytes = rans_encode(all_pairs)
+        header = struct.pack("<HBBBBB", cfg.seq_len, cfg.k_speed, cfg.k_rpm, cfg.throttle_partial_bits, 0, flags)
+        meta = b""
+        for dc, sc in ((dc_s, sc_s), (dc_r, sc_r)):
+            meta += struct.pack(f"<eB{len(sc)}e", dc, len(sc), *sc)
+        rans_block = struct.pack("<H", len(rans_bytes)) + rans_bytes
+        thr_block = _pack_throttle_3state(window[:, t_i], cfg.throttle_partial_bits)
     else:
-        p_t_res = b""
+        dc_t, sc_t, syms_t = _quantize_channel_banded(window[:, t_i], cfg.k_throttle, cfg.bands_throttle)
+        # Single shared rANS stream across all 3 channels (saves 8 bytes of state headers!)
+        all_pairs = [(sym, tables[nbits]) for (sym, nbits) in (syms_s + syms_r + syms_t)]
+        rans_bytes = rans_encode(all_pairs)
+        header = struct.pack("<HBBBBB", cfg.seq_len, cfg.k_speed, cfg.k_rpm, cfg.k_throttle, cfg.throttle_top_r, flags)
+        meta = b""
+        for dc, sc in ((dc_s, sc_s), (dc_r, sc_r), (dc_t, sc_t)):
+            meta += struct.pack(f"<eB{len(sc)}e", dc, len(sc), *sc)
+        rans_block = struct.pack("<H", len(rans_bytes)) + rans_bytes
+        if cfg.throttle_top_r > 0:
+            t_ints = [s for (s, _) in syms_t]
+            rec_t = _reconstruct_channel_banded(dc_t, sc_t, t_ints, cfg.seq_len, cfg.k_throttle, cfg.bands_throttle)
+            if cfg.use_physics_bounds:
+                rec_t = np.clip(rec_t, 0.0, 100.0)
+            thr_block = _pack_sparse_residual(window[:, t_i].astype(np.float32), rec_t, cfg.throttle_top_r)
+        else:
+            thr_block = b""
 
     p_brake = _pack_binary_events(window[:, b_i])
     p_gear = _pack_int_events(window[:, g_i])
-    return header + meta + rans_block + p_t_res + p_brake + p_gear
+    return header + meta + rans_block + thr_block + p_brake + p_gear
 
 
 def decode_rans_jpeg_window(payload: bytes, tables: dict[int, RANSTable], cfg: RANSJpegConfig | None = None) -> np.ndarray:
     """Decode a payload produced by encode_rans_jpeg_window back into (seq_len, 5) float32."""
     cfg = cfg or RANSJpegConfig()
-    seq_len, k_s, k_r, k_t, top_r, flags = struct.unpack_from("<HBBBBB", payload, 0)
+    seq_len, k_s, k_r, k_t_or_bits, top_r, flags = struct.unpack_from("<HBBBBB", payload, 0)
     offset = 7
-    use_bounds = bool(flags & 1)
+    use_bounds = bool(flags & FLAG_PHYSICS_BOUNDS)
+    use_3state = bool(flags & FLAG_THR_3STATE)
 
+    n_dct_ch = 2 if use_3state else 3
     dcs: list[float] = []
     scs: list[list[float]] = []
-    for _ in range(3):
+    for _ in range(n_dct_ch):
         dc, n_sc = struct.unpack_from("<eB", payload, offset)
         offset += 3
         sc = list(struct.unpack_from(f"<{n_sc}e", payload, offset))
@@ -259,9 +348,12 @@ def decode_rans_jpeg_window(payload: bytes, tables: dict[int, RANSTable], cfg: R
     offset += rans_len
 
     # Build exact table order matching encoder
+    ch_spec = ((k_s, cfg.bands_speed), (k_r, cfg.bands_rpm)) if use_3state else (
+        (k_s, cfg.bands_speed), (k_r, cfg.bands_rpm), (k_t_or_bits, cfg.bands_throttle)
+    )
     tab_seq: list[RANSTable] = []
     counts: list[int] = []
-    for k, bands in ((k_s, cfg.bands_speed), (k_r, cfg.bands_rpm), (k_t, cfg.bands_throttle)):
+    for k, bands in ch_spec:
         c = 0
         for start, end_excl, nbits in _slice_bands(k, bands):
             tab = tables[nbits]
@@ -273,19 +365,25 @@ def decode_rans_jpeg_window(payload: bytes, tables: dict[int, RANSTable], cfg: R
     decoded = rans_decode(rans_bytes, tab_seq)
     s_syms = decoded[: counts[0]]
     r_syms = decoded[counts[0] : counts[0] + counts[1]]
-    t_syms = decoded[counts[0] + counts[1] :]
 
     speed = _reconstruct_channel_banded(dcs[0], scs[0], s_syms, seq_len, k_s, cfg.bands_speed)
     rpm = _reconstruct_channel_banded(dcs[1], scs[1], r_syms, seq_len, k_r, cfg.bands_rpm)
-    throttle = _reconstruct_channel_banded(dcs[2], scs[2], t_syms, seq_len, k_t, cfg.bands_throttle)
 
-    if use_bounds:
-        throttle = np.clip(throttle, 0.0, 100.0)
-    if top_r > 0:
-        patch, offset = _unpack_sparse_residual(payload, offset, top_r, seq_len)
-        throttle = throttle + patch
+    if use_3state:
+        throttle, offset = _unpack_throttle_3state(payload, offset, seq_len, nbits=k_t_or_bits)
+    else:
+        t_syms = decoded[counts[0] + counts[1] :]
+        throttle = _reconstruct_channel_banded(dcs[2], scs[2], t_syms, seq_len, k_t_or_bits, cfg.bands_throttle)
         if use_bounds:
             throttle = np.clip(throttle, 0.0, 100.0)
+        if top_r > 0:
+            patch, offset = _unpack_sparse_residual(payload, offset, top_r, seq_len)
+            throttle = throttle + patch
+            if use_bounds:
+                throttle = np.clip(throttle, 0.0, 100.0)
+        if use_bounds:
+            throttle = np.where(throttle <= 2.5, 0.0, throttle)
+            throttle = np.where(throttle >= 97.5, 100.0, throttle)
 
     brake, offset = _unpack_binary_events(payload, offset, seq_len)
     gear, offset = _unpack_int_events(payload, offset, seq_len)

@@ -19,6 +19,12 @@ from src.model import TelemetryAutoencoder
 from src.normalisation import denormalize_windows, normalize_windows
 from src.preprocessing import preprocess_dataset
 from src.jpeg_dct_codec import JpegCodecConfig, decode_jpeg_window, encode_jpeg_window
+from src.rans_jpeg_codec import (
+    RANSJpegConfig,
+    decode_rans_jpeg_window,
+    encode_rans_jpeg_window,
+    fit_rans_tables,
+)
 from src.spectral_codec import CodecConfig, decode_window, encode_window, fit_gear_ratios
 from src.wavelets import compression_ratio, decompose_window, reconstruct_window, threshold_coefficients
 
@@ -102,14 +108,44 @@ def load_models():
     return model_qat
 
 
-def active_codec_label(basis: str, t_mode: str, use_jpeg: bool, use_gr: bool) -> str:
+@st.cache_resource
+def load_rans_tables():
+    """Fit tiny Laplace-smoothed rANS tables once on Silverstone + Monza (LEC)."""
+    train_ws = list(load_data("Silverstone")[0])
+    try:
+        train_ws.extend(load_data("Monza")[0])
+    except Exception:
+        pass
+    tabs_def = fit_rans_tables(train_ws, RANSJpegConfig())
+    tight_cfg = RANSJpegConfig(
+        k_speed=16,
+        k_rpm=52,
+        k_throttle=40,
+        throttle_top_r=0,
+        bands_speed=((6, 7), (16, 4)),
+        bands_rpm=((8, 7), (24, 5), (52, 3)),
+        bands_throttle=((8, 7), (24, 4), (40, 3)),
+    )
+    tabs_tight = fit_rans_tables(train_ws, tight_cfg)
+    return tabs_def, tabs_tight, tight_cfg
+
+
+def active_codec_label(basis: str, t_mode: str, use_jpeg: bool, use_rans: bool, use_gr: bool) -> str:
+    if t_mode == "3state" and use_jpeg and use_rans and basis == "dct" and not use_gr:
+        return "JPEG-DCT + rANS + 3-State"
     if use_jpeg and basis == "dct" and t_mode == "dct" and not use_gr:
-        return "JPEG-DCT"
+        return "JPEG-DCT + rANS" if use_rans else "JPEG-DCT"
     return f"Spectral {basis.upper()}"
 
 
-def encode_active(w32: np.ndarray, basis, ks, kr, kt, top_r, t_mode, t_q, use_gr, use_jpeg, gr_ratios) -> bytes:
+def encode_active(w32: np.ndarray, basis, ks, kr, kt, top_r, t_mode, t_q, use_gr, use_jpeg, use_rans, gr_ratios, r_tables) -> bytes:
+    if t_mode == "3state" and basis == "dct" and use_jpeg and use_rans and not use_gr:
+        rcfg = RANSJpegConfig(k_speed=ks, k_rpm=kr, throttle_mode="3state", throttle_partial_bits=int(t_q))
+        return encode_rans_jpeg_window(w32, r_tables, rcfg)
     if use_jpeg and basis == "dct" and t_mode == "dct" and not use_gr:
+        if use_rans:
+            rcfg = RANSJpegConfig(k_speed=ks, k_rpm=kr, k_throttle=kt, throttle_top_r=top_r)
+            return encode_rans_jpeg_window(w32, r_tables, rcfg)
         jcfg = JpegCodecConfig(k_speed=ks, k_rpm=kr, k_throttle=kt, throttle_top_r=top_r)
         return encode_jpeg_window(w32, jcfg)
     cfg = CodecConfig(
@@ -118,15 +154,21 @@ def encode_active(w32: np.ndarray, basis, ks, kr, kt, top_r, t_mode, t_q, use_gr
         k_rpm=kr,
         k_throttle=kt,
         throttle_top_r=top_r,
-        throttle_mode=t_mode,
+        throttle_mode="rle" if t_mode == "rle" else "dct",
         throttle_q_step=t_q,
         use_gear_ratio_rpm=use_gr,
     )
     return encode_window(w32, cfg, use_zlib=False, gear_ratios=gr_ratios)
 
 
-def decode_active(payload: bytes, basis, ks, kr, kt, top_r, t_mode, use_gr, use_jpeg, gr_ratios) -> np.ndarray:
+def decode_active(payload: bytes, basis, ks, kr, kt, top_r, t_mode, use_gr, use_jpeg, use_rans, gr_ratios, r_tables) -> np.ndarray:
+    if t_mode == "3state" and basis == "dct" and use_jpeg and use_rans and not use_gr:
+        rcfg = RANSJpegConfig(k_speed=ks, k_rpm=kr, throttle_mode="3state")
+        return decode_rans_jpeg_window(payload, r_tables, rcfg)
     if use_jpeg and basis == "dct" and t_mode == "dct" and not use_gr:
+        if use_rans:
+            rcfg = RANSJpegConfig(k_speed=ks, k_rpm=kr, k_throttle=kt, throttle_top_r=top_r)
+            return decode_rans_jpeg_window(payload, r_tables, rcfg)
         jcfg = JpegCodecConfig(k_speed=ks, k_rpm=kr, k_throttle=kt, throttle_top_r=top_r)
         return decode_jpeg_window(payload, jcfg)
     return decode_window(payload, compressed=False, gear_ratios=gr_ratios)
@@ -153,6 +195,12 @@ use_jpeg_packing = st.sidebar.checkbox(
     help="Packs low/mid/high DCT waves into 8/5/3-4 bits instead of uniform int8. Saves ~17-28 B/window with zero codebook.",
     disabled=(spectral_basis != "dct"),
 )
+use_rans = st.sidebar.checkbox(
+    "Lossless rANS Entropy Coding",
+    value=True,
+    help="Stacks byte-renormalized rANS losslessly over JPEG-DCT AC coefficients. Identical PSNR, ~5-8% smaller across all tracks including Monaco.",
+    disabled=(not use_jpeg_packing or spectral_basis != "dct"),
+)
 use_gear_ratio_rpm = st.sidebar.checkbox(
     "Gear-Ratio RPM residual (experimental)",
     value=False,
@@ -162,11 +210,22 @@ k_speed = st.sidebar.slider("Speed modes (K)", 4, 64, 16, step=4)
 k_rpm = st.sidebar.slider("RPM modes (K)", 4, 64, 16 if use_gear_ratio_rpm else 52, step=4)
 throttle_mode = st.sidebar.selectbox(
     "Throttle Encoding",
-    ["dct", "rle"],
+    ["3state", "dct", "rle"],
     index=0,
-    help="DCT + sparse spikes keeps CR >15x with fixed size; RLE gives ~41-48 dB on Throttle (best on Monza, slightly bigger overall).",
+    help="3state (recommended): exact 0%/100% map + direct n-bit partial samples (zero Gibbs ringing, ~45 dB). dct: cosine waves + spike patch. rle: run-length coding.",
 )
-if throttle_mode == "dct":
+if throttle_mode == "3state":
+    k_throttle = 32
+    throttle_top_r = 0
+    throttle_q_step = st.sidebar.slider(
+        "Partial Throttle bits",
+        4,
+        7,
+        5,
+        step=1,
+        help="5 bits = +-1.6% max error (~45 dB, smaller than DCT+r8). 6 bits = +-0.8% max error (~50 dB).",
+    )
+elif throttle_mode == "dct":
     k_throttle = st.sidebar.slider("Throttle modes (K)", 4, 64, 32, step=4)
     throttle_top_r = st.sidebar.slider(
         "Throttle spike residual (top-r)",
@@ -186,20 +245,10 @@ show_spectral = st.sidebar.checkbox("Show Spectral Codec overlay", value=True)
 show_dwt = st.sidebar.checkbox("Show DWT overlay", value=True)
 show_cnn = st.sidebar.checkbox("Show CNN QAT overlay", value=True)
 
-codec_cfg = CodecConfig(
-    basis=spectral_basis,
-    k_speed=k_speed,
-    k_rpm=k_rpm,
-    k_throttle=k_throttle,
-    throttle_top_r=throttle_top_r,
-    throttle_mode=throttle_mode,
-    throttle_q_step=throttle_q_step,
-    use_gear_ratio_rpm=use_gear_ratio_rpm,
-)
-
 with st.spinner(f"Loading {selected_track} Dataset and Models..."):
     test_windows, stats, gear_ratios = load_data(selected_track)
     model_qat = load_models()
+    rans_tables_def, rans_tables_tight, rans_tight_cfg = load_rans_tables()
 
 st.title("F1 Telemetry Compressor")
 st.markdown(
@@ -246,15 +295,15 @@ with tab1:
     cnn_bytes = len(zlib.compress(lu8.tobytes())) + 8
     cnn_cr_w = ORIGINAL_FP32_BYTES / cnn_bytes
 
-    # Spectral / JPEG-DCT + Sparse Event Codec
-    spec_label = active_codec_label(spectral_basis, throttle_mode, use_jpeg_packing, use_gear_ratio_rpm)
+    # Spectral / JPEG-DCT (+ rANS) + Sparse Event Codec
+    spec_label = active_codec_label(spectral_basis, throttle_mode, use_jpeg_packing, use_rans, use_gear_ratio_rpm)
     spec_payload = encode_active(
         window, spectral_basis, k_speed, k_rpm, k_throttle, throttle_top_r,
-        throttle_mode, throttle_q_step, use_gear_ratio_rpm, use_jpeg_packing, gear_ratios,
+        throttle_mode, throttle_q_step, use_gear_ratio_rpm, use_jpeg_packing, use_rans, gear_ratios, rans_tables_def,
     )
     reconstructed_spec = decode_active(
         spec_payload, spectral_basis, k_speed, k_rpm, k_throttle, throttle_top_r,
-        throttle_mode, use_gear_ratio_rpm, use_jpeg_packing, gear_ratios,
+        throttle_mode, use_gear_ratio_rpm, use_jpeg_packing, use_rans, gear_ratios, rans_tables_def,
     )
     spec_bytes = len(spec_payload)
     spec_cr_w = ORIGINAL_FP32_BYTES / spec_bytes
@@ -299,7 +348,7 @@ with tab1:
 
 # --- Cached Global Metrics ---
 @st.cache_data
-def compute_global_metrics(track_name, basis, ks, kr, kt, top_r, t_mode, t_q, use_gr, use_jpeg):
+def compute_global_metrics(track_name, basis, ks, kr, kt, top_r, t_mode, t_q, use_gr, use_jpeg, use_r):
 
     dwt_crs = []
     cnn_zlib_sizes = []
@@ -334,13 +383,13 @@ def compute_global_metrics(track_name, basis, ks, kr, kt, top_r, t_mode, t_q, us
             latent_uint8 = torch.zeros_like(latent_float).byte().numpy()
         cnn_zlib_sizes.append(len(zlib.compress(latent_uint8.tobytes())) + quant_metadata_bytes)
 
-        # Spectral / JPEG-DCT + Events
+        # Spectral / JPEG-DCT (+ rANS) + Events
         t0 = time.perf_counter()
-        payload = encode_active(w32, basis, ks, kr, kt, top_r, t_mode, t_q, use_gr, use_jpeg, gear_ratios)
+        payload = encode_active(w32, basis, ks, kr, kt, top_r, t_mode, t_q, use_gr, use_jpeg, use_r, gear_ratios, rans_tables_def)
         spec_enc_times.append((time.perf_counter() - t0) * 1000.0)
 
         t1 = time.perf_counter()
-        recon_spec = decode_active(payload, basis, ks, kr, kt, top_r, t_mode, use_gr, use_jpeg, gear_ratios)
+        recon_spec = decode_active(payload, basis, ks, kr, kt, top_r, t_mode, use_gr, use_jpeg, use_r, gear_ratios, rans_tables_def)
         spec_dec_times.append((time.perf_counter() - t1) * 1000.0)
         spec_sizes.append(len(payload))
 
@@ -397,7 +446,7 @@ def compute_global_metrics(track_name, basis, ks, kr, kt, top_r, t_mode, t_q, us
 
 global_metrics = compute_global_metrics(
     selected_track, spectral_basis, k_speed, k_rpm, k_throttle, throttle_top_r,
-    throttle_mode, throttle_q_step, use_gear_ratio_rpm, use_jpeg_packing,
+    throttle_mode, throttle_q_step, use_gear_ratio_rpm, use_jpeg_packing, use_rans,
 )
 
 # --- TAB 2: Core Metrics ---
@@ -433,7 +482,7 @@ with tab2:
 
 # --- TAB 3: Transient Preservation ---
 @st.cache_data
-def compute_transient_metrics(track_name, basis, ks, kr, kt, top_r, t_mode, t_q, use_gr, use_jpeg):
+def compute_transient_metrics(track_name, basis, ks, kr, kt, top_r, t_mode, t_q, use_gr, use_jpeg, use_r):
     rpm_idx = CHANNELS.index("RPM")
 
     scores = [np.max(np.abs(w[1:, rpm_idx] - w[:-1, rpm_idx])) for w in test_windows]
@@ -448,8 +497,8 @@ def compute_transient_metrics(track_name, basis, ks, kr, kt, top_r, t_mode, t_q,
         for idx in indices:
             w = test_windows[idx].astype(np.float32)
             _, recon_cnn = run_cnn_window(model_qat, w, stats)
-            payload = encode_active(w, basis, ks, kr, kt, top_r, t_mode, t_q, use_gr, use_jpeg, gear_ratios)
-            recon_spc = decode_active(payload, basis, ks, kr, kt, top_r, t_mode, use_gr, use_jpeg, gear_ratios)
+            payload = encode_active(w, basis, ks, kr, kt, top_r, t_mode, t_q, use_gr, use_jpeg, use_r, gear_ratios, rans_tables_def)
+            recon_spc = decode_active(payload, basis, ks, kr, kt, top_r, t_mode, use_gr, use_jpeg, use_r, gear_ratios, rans_tables_def)
             for i, ch in enumerate(CHANNELS):
                 m_cnn[ch].append(float(np.mean(np.abs(w[:, i] - recon_cnn[:, i]))))
                 m_spc[ch].append(float(np.mean(np.abs(w[:, i] - recon_spc[:, i]))))
@@ -465,7 +514,7 @@ def compute_transient_metrics(track_name, basis, ks, kr, kt, top_r, t_mode, t_q,
 
 cnn_s_mae, cnn_t_mae, spc_s_mae, spc_t_mae = compute_transient_metrics(
     selected_track, spectral_basis, k_speed, k_rpm, k_throttle, throttle_top_r,
-    throttle_mode, throttle_q_step, use_gear_ratio_rpm, use_jpeg_packing,
+    throttle_mode, throttle_q_step, use_gear_ratio_rpm, use_jpeg_packing, use_rans,
 )
 
 with tab3:
@@ -521,14 +570,20 @@ with tab4:
 def compute_rd_curve(track_name):
     cont_channels = ["Speed", "RPM", "Throttle"]
 
-    def eval_cfg(label, cfg, is_jpeg=False):
+    def eval_cfg(label, cfg, mode="dct"):
         sizes = []
         psnrs = {ch: [] for ch in cont_channels}
         for w in test_windows:
             w32 = w.astype(np.float32)
-            if is_jpeg:
+            if mode == "jpeg":
                 payload = encode_jpeg_window(w32, cfg)
                 recon = decode_jpeg_window(payload, cfg)
+            elif mode == "rans_def":
+                payload = encode_rans_jpeg_window(w32, rans_tables_def, cfg)
+                recon = decode_rans_jpeg_window(payload, rans_tables_def, cfg)
+            elif mode == "rans_tight":
+                payload = encode_rans_jpeg_window(w32, rans_tables_tight, cfg)
+                recon = decode_rans_jpeg_window(payload, rans_tables_tight, cfg)
             else:
                 payload = encode_window(w32, cfg, use_zlib=False, gear_ratios=gear_ratios)
                 recon = decode_window(payload, compressed=False, gear_ratios=gear_ratios)
@@ -556,20 +611,12 @@ def compute_rd_curve(track_name):
         for k in [8, 12, 16, 20, 24, 32]
     ]
     hankel_row = eval_cfg("Hankel K=24", CodecConfig(basis="hankel", k_speed=24, k_rpm=24, k_throttle=24))
-    j_tight = JpegCodecConfig(
-        k_speed=16,
-        k_rpm=52,
-        k_throttle=40,
-        throttle_top_r=0,
-        bands_speed=((6, 7), (16, 4)),
-        bands_rpm=((8, 7), (24, 5), (52, 3)),
-        bands_throttle=((8, 7), (24, 4), (40, 3)),
-    )
     tuned_rows = [
         eval_cfg("DCT (16,52,32)+r8", CodecConfig(basis="dct", k_speed=16, k_rpm=52, k_throttle=32, throttle_top_r=8)),
-        eval_cfg("JPEG-DCT (16,52,32)+r8", JpegCodecConfig(k_speed=16, k_rpm=52, k_throttle=32, throttle_top_r=8), is_jpeg=True),
-        eval_cfg("JPEG-DCT (16,52,40) tight", j_tight, is_jpeg=True),
-        eval_cfg("DCT (16,52)+RLE5%", CodecConfig(basis="dct", k_speed=16, k_rpm=52, throttle_mode="rle", throttle_q_step=5)),
+        eval_cfg("JPEG-DCT (16,52,32)+r8", JpegCodecConfig(k_speed=16, k_rpm=52, k_throttle=32, throttle_top_r=8), mode="jpeg"),
+        eval_cfg("JPEG-DCT+rANS (16,52,32)+r8", RANSJpegConfig(k_speed=16, k_rpm=52, k_throttle=32, throttle_top_r=8), mode="rans_def"),
+        eval_cfg("rANS + 3-State 5b (default)", RANSJpegConfig(k_speed=16, k_rpm=52, throttle_mode="3state", throttle_partial_bits=5), mode="rans_def"),
+        eval_cfg("JPEG-DCT+rANS (16,52,40) tight", rans_tight_cfg, mode="rans_tight"),
     ]
     return dct_rows, hankel_row, tuned_rows
 
@@ -609,15 +656,15 @@ with tab5:
             ha="center",
             fontsize=8,
         )
-    colors_tuned = ["orange", "teal", "darkgreen", "purple"]
-    markers_tuned = ["s", "D", "P", "^"]
+    colors_tuned = ["orange", "teal", "deepskyblue", "darkgreen", "purple"]
+    markers_tuned = ["s", "D", "o", "P", "^"]
     for tr, col, mk in zip(tuned_rows, colors_tuned, markers_tuned):
         ax_cr.scatter([tr["CR"]], [tr["Avg Continuous PSNR"]], color=col, s=90, marker=mk, zorder=5, label=tr["Label"])
     ax_cr.scatter([hankel_row["CR"]], [hankel_row["Avg Continuous PSNR"]], color="red", s=90, marker="X", zorder=5, label="Hankel K=24 (STU ablation)")
     ax_cr.scatter([global_metrics["cnn_zlib_cr"]], [cnn_avg_cont], color="blue", s=110, marker="*", zorder=5, label="CNN INT8 + Zlib Baseline")
     ax_cr.set_xlabel("Compression Ratio (vs FP32 2560 B)")
     ax_cr.set_ylabel("Avg Continuous PSNR (dB)")
-    ax_cr.set_title("Rate-Distortion: JPEG-DCT vs DCT vs RLE vs Hankel vs CNN")
+    ax_cr.set_title("Rate-Distortion: JPEG-DCT + rANS vs DCT vs RLE vs CNN")
     ax_cr.grid(True, alpha=0.3)
     ax_cr.legend(fontsize=8, loc="upper right", framealpha=0.9)
 
