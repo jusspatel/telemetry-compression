@@ -18,7 +18,6 @@ import struct
 from dataclasses import dataclass, field
 
 import numpy as np
-from scipy.fft import dct, idct
 
 from src.config import CHANNELS, WINDOW_SIZE
 from src.spectral_codec import (
@@ -28,6 +27,8 @@ from src.spectral_codec import (
     _unpack_binary_events,
     _unpack_int_events,
     _unpack_sparse_residual,
+    dct,
+    idct,
 )
 
 
