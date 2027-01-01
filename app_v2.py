@@ -32,7 +32,7 @@ from src.sim_v2_codec import (
     fit_sim_v2_tables,
 )
 
-CSV_PATH = Path("data") / "zandvoort_100hz.csv"
+CSV_DIR = Path("data")
 SAMPLE_RATE_HZ = 100.0
 
 st.set_page_config(page_title="Telemetry Compressor v2 (100 Hz)", layout="wide")
@@ -96,16 +96,25 @@ def get_tables_and_ratios(path_str: str, window_size: int, ks: int, kr: int, rpm
     return fit_sim_v2_tables(train_ws, cfg, gear_ratios=ratios), ratios
 
 
-# --- Missing Data Guard ---
-if not CSV_PATH.exists():
+# --- Dataset Selection & Missing Data Guard ---
+available_csvs = sorted(CSV_DIR.glob("*.csv")) if CSV_DIR.exists() else []
+if not available_csvs:
     st.title("Telemetry Compressor v2 (100 Hz)")
-    st.error(f"Dataset not found at `{CSV_PATH}`.")
-    st.code("pip install datasets\npython download_zandvoort.py", language="bash")
+    st.error(f"No CSV datasets found in `{CSV_DIR}`.")
+    st.code("pip install datasets\npython download_zandvoort.py\npython download_spa.py", language="bash")
     st.stop()
 
+st.sidebar.header("v2 Sim Telemetry (100 Hz)")
+default_csv_idx = next((i for i, p in enumerate(available_csvs) if "spa" in p.name.lower()), 0)
+CSV_PATH = st.sidebar.selectbox(
+    "Dataset",
+    available_csvs,
+    index=default_csv_idx,
+    format_func=lambda p: p.stem.replace("_", " ").title(),
+)
+dataset_label = CSV_PATH.stem.replace("_", " ").title()
 
 # --- Sidebar Controls ---
-st.sidebar.header("v2 Sim Telemetry (100 Hz)")
 preset = st.sidebar.selectbox(
     "Preset",
     [
@@ -182,7 +191,7 @@ else:
     rpm_badge = f"`JPEG-DCT K={k_rpm}+rANS` (`RPM`)"
 st.title("Telemetry Compressor v2 — 100 Hz Sim Edition")
 st.markdown(
-    "**Assetto Corsa · Zandvoort · McLaren F1 GTR (`100 Hz` synced physics)**  \n"
+    f"**Assetto Corsa · {dataset_label} (`100 Hz` synced physics)**  \n"
     f"`JPEG-DCT+rANS` (`Speed`) · {rpm_badge} · **`3-State n-bit`** (`Throttle`, continuous `Brake`) · "
     "`Change-Point Events` (`nGear`)"
 )
@@ -498,7 +507,7 @@ def compute_v2_rd_gr(path_str: str, active_rpm_mode: str):
 df_rd = compute_v2_rd_gr(str(CSV_PATH), rpm_mode)
 
 with tab4:
-    st.header("v2 Rate–Distortion Curve (100 Hz Zandvoort)")
+    st.header(f"v2 Rate–Distortion Curve ({dataset_label})")
     st.markdown("**Upper-right is better** (higher Compression Ratio and higher average PSNR across `Speed`, `RPM`, `Throttle`, `Brake`).")
 
     fig_rd = Figure(figsize=(13, 5.2), dpi=100, facecolor="white")

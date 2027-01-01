@@ -24,9 +24,70 @@ import zlib
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.fft import dct, idct
 
 from src.config import CHANNELS, WINDOW_SIZE
+
+_TWIDDLE_CACHE: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+
+
+def _dct_twiddles(n: int) -> tuple[np.ndarray, np.ndarray]:
+    pair = _TWIDDLE_CACHE.get(n)
+    if pair is None:
+        k = np.arange(n, dtype=np.float64)
+        ang = np.pi * k / (2.0 * n)
+        pair = (np.exp(-1j * ang), np.exp(1j * ang))
+        _TWIDDLE_CACHE[n] = pair
+    return pair
+
+
+def dct(x: np.ndarray, type: int = 2, norm: str = "ortho") -> np.ndarray:
+    """Pure-NumPy orthonormal DCT-II (matches scipy.fft.dct to ~1e-15, zero SciPy dependency)."""
+    if type != 2 or norm != "ortho":
+        raise ValueError("Only type=2, norm='ortho' is implemented.")
+    arr = np.asarray(x, dtype=np.float64)
+    n = arr.shape[0]
+    if n == 1:
+        return arr.copy()
+    if n % 2 != 0:
+        idx = np.arange(n, dtype=np.float64)
+        basis = np.cos(np.pi * np.outer(idx, idx + 0.5) / n)
+        out = basis @ arr
+        out *= np.sqrt(2.0 / n)
+        out[0] /= np.sqrt(2.0)
+        return out
+    tw_fwd, _ = _dct_twiddles(n)
+    y = np.empty(n, dtype=np.float64)
+    half = n // 2
+    y[:half] = arr[0::2]
+    y[half:] = arr[1::2][::-1]
+    out = np.real(np.fft.fft(y) * tw_fwd) * np.sqrt(2.0 / n)
+    out[0] /= np.sqrt(2.0)
+    return out
+
+
+def idct(X: np.ndarray, type: int = 2, norm: str = "ortho") -> np.ndarray:
+    """Pure-NumPy orthonormal IDCT-II (matches scipy.fft.idct to ~1e-15, zero SciPy dependency)."""
+    if type != 2 or norm != "ortho":
+        raise ValueError("Only type=2, norm='ortho' is implemented.")
+    arr = np.asarray(X, dtype=np.float64)
+    n = arr.shape[0]
+    if n == 1:
+        return arr.copy()
+    if n % 2 != 0:
+        idx = np.arange(n, dtype=np.float64)
+        basis = np.cos(np.pi * np.outer(idx, idx + 0.5) / n)
+        s = arr.copy()
+        s[0] /= np.sqrt(2.0)
+        return (basis.T @ s) * np.sqrt(2.0 / n)
+    _, tw_inv = _dct_twiddles(n)
+    s = arr.copy()
+    s[0] /= np.sqrt(2.0)
+    v = np.real(np.fft.ifft(s * tw_inv)) * np.sqrt(2.0 * n)
+    out = np.empty(n, dtype=np.float64)
+    half = n // 2
+    out[0::2] = v[:half]
+    out[1::2] = v[half:][::-1]
+    return out
 
 BASIS_DCT = 0
 BASIS_HANKEL = 1

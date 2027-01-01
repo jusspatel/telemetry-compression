@@ -17,7 +17,6 @@ import struct
 from dataclasses import dataclass, field
 
 import numpy as np
-from scipy.fft import dct, idct
 
 from src.config import CHANNELS, WINDOW_SIZE
 from src.jpeg_dct_codec import (
@@ -35,6 +34,8 @@ from src.spectral_codec import (
     _unpack_binary_events,
     _unpack_int_events,
     _unpack_sparse_residual,
+    dct,
+    idct,
 )
 
 SCALE_BITS = 12
@@ -67,16 +68,46 @@ class RANSTable:
                 diff += 1
             i += 1
 
-        self.freq = scaled.astype(np.int32)
-        self.cum = np.zeros(n_syms, dtype=np.int32)
-        self.cum[1:] = np.cumsum(self.freq[:-1])
+        self.freq = scaled.astype(np.uint16)
+        self.cum = np.zeros(n_syms, dtype=np.uint16)
+        self.cum[1:] = np.cumsum(self.freq[:-1], dtype=np.uint32).astype(np.uint16)
+        self._slot_to_sym: np.ndarray | None = None
 
-        # O(1) decode lookup table: slot in [0..4095] -> symbol id
-        self.slot_to_sym = np.empty(SCALE_TOTAL, dtype=np.int32)
-        for s in range(n_syms):
-            start = int(self.cum[s])
-            end = start + int(self.freq[s])
-            self.slot_to_sym[start:end] = s
+    @classmethod
+    def from_freq(cls, freq: np.ndarray) -> "RANSTable":
+        """Build directly from normalized uint16 frequencies summing strictly to SCALE_TOTAL."""
+        arr = np.asarray(freq, dtype=np.uint16)
+        if int(arr.sum(dtype=np.uint64)) != SCALE_TOTAL:
+            raise ValueError(f"Normalized frequencies must sum to {SCALE_TOTAL}, got {int(arr.sum())}")
+        if np.any(arr == 0):
+            raise ValueError("All rANS symbol frequencies must be >= 1.")
+        obj = cls.__new__(cls)
+        obj.freq = arr.copy()
+        obj.cum = np.zeros(len(arr), dtype=np.uint16)
+        obj.cum[1:] = np.cumsum(obj.freq[:-1], dtype=np.uint32).astype(np.uint16)
+        obj._slot_to_sym = None
+        return obj
+
+    @property
+    def slot_to_sym(self) -> np.ndarray:
+        """Lazy compact decode LUT (uint8 for <=256 symbols -> 4 KB instead of 16 KB)."""
+        lut = self._slot_to_sym
+        if lut is None:
+            n_syms = len(self.freq)
+            dtype = np.uint8 if n_syms <= 256 else np.uint16
+            lut = np.empty(SCALE_TOTAL, dtype=dtype)
+            for s in range(n_syms):
+                start = int(self.cum[s])
+                end = start + int(self.freq[s])
+                lut[start:end] = s
+            self._slot_to_sym = lut
+        return lut
+
+    def decode_slot(self, slot: int, use_lut: bool = True) -> int:
+        """Map slot in [0..SCALE_TOTAL-1] to symbol id (O(1) LUT or zero-RAM binary search)."""
+        if use_lut:
+            return int(self.slot_to_sym[slot])
+        return int(np.searchsorted(self.cum, slot, side="right")) - 1
 
 
 def rans_encode(symbols: list[tuple[int, RANSTable]]) -> bytes:
@@ -102,7 +133,7 @@ def rans_encode(symbols: list[tuple[int, RANSTable]]) -> bytes:
     return struct.pack("<I", state) + bytes(out)
 
 
-def rans_decode(data: bytes, tables: list[RANSTable]) -> list[int]:
+def rans_decode(data: bytes, tables: list[RANSTable], use_lut: bool = True) -> list[int]:
     """Decode len(tables) symbols from a byte stream produced by rans_encode."""
     (state,) = struct.unpack_from("<I", data, 0)
     pos = 4
@@ -111,7 +142,7 @@ def rans_decode(data: bytes, tables: list[RANSTable]) -> list[int]:
 
     for tab in tables:
         slot = state & (SCALE_TOTAL - 1)
-        sym = int(tab.slot_to_sym[slot])
+        sym = tab.decode_slot(slot, use_lut=use_lut)
         decoded.append(sym)
         f = int(tab.freq[sym])
         c = int(tab.cum[sym])

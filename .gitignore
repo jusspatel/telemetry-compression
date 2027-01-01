@@ -9,3 +9,5 @@ data/*.csv
 data/*.parquet
 query/
 __pycache__/
+*.exe
+*.tv2

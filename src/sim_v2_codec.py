@@ -15,7 +15,9 @@ Zero training, zero codebook, ~0.1 ms per 1.28s window (128 samples @ 100 Hz).
 from __future__ import annotations
 
 import struct
+import zlib
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
@@ -54,10 +56,22 @@ RPM_MIN = 0.0
 RPM_MAX = 18000.0
 
 
-def _rans_decode_step(state: int, pos: int, data: bytes, tab: RANSTable) -> tuple[int, int, int]:
+MODEL_MAGIC = b"TV2M"
+MODEL_VERSION = 1
+_MODE_TO_ID = {RPM_MODE_DCT: 0, RPM_MODE_D1: 1, RPM_MODE_GR_D1: 2}
+_ID_TO_MODE = {v: k for k, v in _MODE_TO_ID.items()}
+
+
+def _rans_decode_step(
+    state: int,
+    pos: int,
+    data: bytes,
+    tab: RANSTable,
+    use_lut: bool = True,
+) -> tuple[int, int, int]:
     """Decode one rANS symbol, returning (sym, new_state, new_pos) for causal context switching."""
     slot = state & (SCALE_TOTAL - 1)
-    sym = int(tab.slot_to_sym[slot])
+    sym = tab.decode_slot(slot, use_lut=use_lut)
     f = int(tab.freq[sym])
     c = int(tab.cum[sym])
     state = f * (state >> SCALE_BITS) + (slot - c)
@@ -66,6 +80,95 @@ def _rans_decode_step(state: int, pos: int, data: bytes, tab: RANSTable) -> tupl
         state = (state << 8) | data[pos]
         pos += 1
     return sym, state, pos
+
+
+def serialize_sim_v2_model(
+    cfg: SimV2Config,
+    tables: dict[int, RANSTable],
+    gear_ratios: dict[int, float] | None = None,
+) -> bytes:
+    """Serialize SimV2Config + gear_ratios + zlib-9 uint16 rANS freq tables (~500-600 B)."""
+    mode_id = _MODE_TO_ID[cfg.rpm_mode]
+    ratios = gear_ratios or {}
+    body = bytearray()
+    body.extend(
+        struct.pack(
+            "<HBBBBBB",
+            cfg.seq_len,
+            cfg.k_speed,
+            cfg.k_rpm,
+            cfg.throttle_bits,
+            cfg.brake_bits,
+            mode_id,
+            cfg.rpm_q_step,
+        )
+    )
+    body.extend(struct.pack("<B", len(ratios)))
+    for g in sorted(ratios):
+        body.extend(struct.pack("<Bd", int(g), float(ratios[g])))
+    body.extend(struct.pack("<B", len(tables)))
+    for key in sorted(tables):
+        freq = np.asarray(tables[key].freq, dtype=np.uint16)
+        body.extend(struct.pack("<bH", int(key), len(freq)))
+        body.extend(freq.tobytes())
+    compressed = zlib.compress(bytes(body), level=9)
+    return MODEL_MAGIC + struct.pack("<B", MODEL_VERSION) + compressed
+
+
+def deserialize_sim_v2_model(data: bytes) -> tuple[SimV2Config, dict[int, RANSTable], dict[int, float]]:
+    """Deserialize bytes produced by serialize_sim_v2_model."""
+    if len(data) < 5 or data[:4] != MODEL_MAGIC:
+        raise ValueError("Invalid SimV2 model magic header.")
+    ver = data[4]
+    if ver != MODEL_VERSION:
+        raise ValueError(f"Unsupported SimV2 model version: {ver}")
+    body = zlib.decompress(data[5:])
+    off = 0
+    seq_len, k_speed, k_rpm, t_bits, b_bits, mode_id, q_step = struct.unpack_from("<HBBBBBB", body, off)
+    off += 8
+    cfg = SimV2Config(
+        k_speed=k_speed,
+        k_rpm=k_rpm,
+        throttle_bits=t_bits,
+        brake_bits=b_bits,
+        seq_len=seq_len,
+        rpm_mode=_ID_TO_MODE[mode_id],
+        rpm_q_step=q_step,
+    )
+    (n_ratios,) = struct.unpack_from("<B", body, off)
+    off += 1
+    ratios: dict[int, float] = {}
+    for _ in range(n_ratios):
+        g, r = struct.unpack_from("<Bd", body, off)
+        off += 9
+        ratios[int(g)] = float(r)
+    (n_tabs,) = struct.unpack_from("<B", body, off)
+    off += 1
+    tables: dict[int, RANSTable] = {}
+    for _ in range(n_tabs):
+        key, n_syms = struct.unpack_from("<bH", body, off)
+        off += 3
+        freq = np.frombuffer(body, dtype=np.uint16, count=n_syms, offset=off).copy()
+        off += 2 * n_syms
+        tables[int(key)] = RANSTable.from_freq(freq)
+    return cfg, tables, ratios
+
+
+def save_sim_v2_model(
+    path: str | Path,
+    cfg: SimV2Config,
+    tables: dict[int, RANSTable],
+    gear_ratios: dict[int, float] | None = None,
+) -> int:
+    """Write compact compressed SimV2 model to disk and return byte size."""
+    blob = serialize_sim_v2_model(cfg, tables, gear_ratios)
+    Path(path).write_bytes(blob)
+    return len(blob)
+
+
+def load_sim_v2_model(path: str | Path) -> tuple[SimV2Config, dict[int, RANSTable], dict[int, float]]:
+    """Load compact compressed SimV2 model from disk."""
+    return deserialize_sim_v2_model(Path(path).read_bytes())
 
 
 def fit_gear_ratios(train_windows: list[np.ndarray]) -> dict[int, float]:
@@ -110,6 +213,8 @@ def _encode_rpm_gr_d1(
     prev = max(RPM_MIN, min(RPM_MAX, float(r0)))
     prev2 = prev
     g_int = np.rint(gear).astype(np.int32)
+    # Quantize speed steps to 0.01 km/h so Python FFT and C cos() stay bit-identical across .5 boundaries
+    spd_c = [round(float(v) * 100.0) for v in speed_dec]
     syms: list[int] = []
     ctxs: list[int] = []
     esc: list[int] = []
@@ -117,7 +222,7 @@ def _encode_rpm_gr_d1(
         pred, ctx = _gr_predict_and_ctx(
             int(g_int[i]),
             int(g_int[i - 1]),
-            float(speed_dec[i]) - float(speed_dec[i - 1]),
+            (spd_c[i] - spd_c[i - 1]) * 0.01,
             prev,
             prev2,
             gear_ratios,
@@ -347,6 +452,7 @@ def decode_sim_v2(
     payload: bytes,
     tables: dict[int, RANSTable],
     gear_ratios: dict[int, float] | None = None,
+    use_lut: bool = True,
 ) -> np.ndarray:
     """Decode a payload produced by encode_sim_v2 back into (seq_len, 5) float32."""
     seq_len, k_s, rpm_param, pedal_bits, flags = struct.unpack_from("<HBBBB", payload, 0)
@@ -382,7 +488,7 @@ def decode_sim_v2(
         for start, end_excl, nb in _slice_bands(k_s, bands_s):
             tab = tables[nb]
             for _ in range(end_excl - start):
-                sym, state, pos = _rans_decode_step(state, pos, rans_bytes, tab)
+                sym, state, pos = _rans_decode_step(state, pos, rans_bytes, tab, use_lut=use_lut)
                 syms_s.append(sym)
         speed = _reconstruct_speed_exact(float(dc_s), [float(v) for v in sc_s], syms_s, seq_len, k_s, bands_s)
 
@@ -390,17 +496,18 @@ def decode_sim_v2(
         prev = max(RPM_MIN, min(RPM_MAX, float(r0_u16)))
         prev2 = prev
         rpm[0] = prev
+        spd_c = [round(float(v) * 100.0) for v in speed]
         e_i = 0
         for i in range(1, seq_len):
             pred, ctx = _gr_predict_and_ctx(
                 int(g_int[i]),
                 int(g_int[i - 1]),
-                float(speed[i]) - float(speed[i - 1]),
+                (spd_c[i] - spd_c[i - 1]) * 0.01,
                 prev,
                 prev2,
                 gear_ratios,
             )
-            sym, state, pos = _rans_decode_step(state, pos, rans_bytes, tables[RPM_GR_TABLE_KEYS[ctx]])
+            sym, state, pos = _rans_decode_step(state, pos, rans_bytes, tables[RPM_GR_TABLE_KEYS[ctx]], use_lut=use_lut)
             if sym == RPM_GR_ESC_SYM:
                 (ev,) = struct.unpack_from("<H", payload, esc_offset + 2 * e_i)
                 e_i += 1
@@ -444,7 +551,7 @@ def decode_sim_v2(
             for start, end_excl, nb in _slice_bands(rpm_param, bands_r):
                 tab_seq.extend([tables[nb]] * (end_excl - start))
 
-        decoded = rans_decode(rans_bytes, tab_seq)
+        decoded = rans_decode(rans_bytes, tab_seq, use_lut=use_lut)
         speed = _reconstruct_speed_exact(float(dc_s), [float(v) for v in sc_s], decoded[:n_speed], seq_len, k_s, bands_s)
 
         if use_d1:
