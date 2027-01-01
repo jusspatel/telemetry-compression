@@ -5,3 +5,7 @@ src/__pycache__
 *.pth
 !quantized_autoencoder.pth
 mlp_comparison_viz.png
+data/*.csv
+data/*.parquet
+query/
+__pycache__/
