@@ -1,5 +1,9 @@
 # Telemetry Compressor v2 — 100 Hz Sim Edition (`GR-Delta1` + C99)
 
+<<<<<<< Updated upstream
+=======
+> **Download standalone Windows CLI (`tv2.exe`):** [Latest GitHub Release](https://github.com/jusspatel/telemetry-compression/releases/latest) *(zero dependencies, ready to run)*  
+>>>>>>> Stashed changes
 > **Other versions:** [README.md](README.md) (5 Hz FastF1 Spectral + Event Codec) · [README_v1.md](README_v1.md) (Original INT8 QAT CNN Autoencoder)
 
 High-rate **100 Hz** Assetto Corsa telemetry codec (**Zandvoort** & **Spa-Francorchamps**) engineered for **zero Gibbs ringing**, **hard-bounded RPM error (`MaxErr <= q/2`)**, **tiny memory footprint (`~569 B` model, `~3.2 KB` RAM)**, and **standalone zero-allocation C99 execution (`~40–55 µs`/window)**.
